@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Claude Answer Generation for AI Prabhupada RAG
-Uses Anthropic Sonnet 4.5 to generate scripture-grounded answers in Prabhupada's teaching style.
+Uses Anthropic Claude (model from ANTHROPIC_MODEL) to generate scripture-grounded answers in Prabhupada's teaching style.
 
 Two modes:
   - concise: ~400 words (3-4 min audio at 120 wpm), optimized for voice synthesis (default for --voice)
@@ -24,8 +24,17 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 logger = logging.getLogger(__name__)
 
-# Model — configurable via env var so deployments can switch without code changes
-ANSWER_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929")
+# Model — configurable via env var so deployments can switch without code changes.
+# Models retire (claude-sonnet-4-5 retired 2026-11-30 and took prod answers down with it).
+ANSWER_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+
+# Effort — Claude 4.6+/5.x models think adaptively; "low" keeps answers fast (Sonnet 5.5
+# at low skipped thinking in the 2026-12-03 bake-off: first word ~0.8s). 4.6 accepts it too.
+_EFFORT_KWARGS = {"output_config": {"effort": "low"}}
+
+# max_tokens counts thinking + answer on 5.x models, so leave headroom above the word targets.
+MAX_TOKENS_CONCISE = 4096
+MAX_TOKENS_FULL = 8192
 
 # Voice response length targets (measured: ~120 words/minute of Prabhupada speech)
 MINIMUM_VOICE_WORDS = 340  # Hard floor for retry logic (slightly under 3 min to allow tolerance)
@@ -144,7 +153,7 @@ def get_anthropic_client():
             return _anthropic_client
         except ImportError:
             raise ImportError(
-                "anthropic package not installed. Run: pip3 install 'anthropic>=0.40.0'"
+                "anthropic package not installed. Run: pip3 install 'anthropic==0.86.0'"
             )
 
 
@@ -160,6 +169,15 @@ def _validate_inputs(question: str, passages: list) -> None:
         )
     if not isinstance(passages, (list, tuple)):
         raise ValueError("Passages must be a list")
+
+
+def _answer_text(response) -> str:
+    """Join the text blocks. 5.x responses can start with a `thinking` block, so content[0] is not the answer."""
+    text = "".join(block.text for block in response.content if block.type == "text")
+    if not text.strip():
+        # Fail loud: callers refund quota on exceptions; an empty string would charge the user for nothing.
+        raise RuntimeError(f"No answer text in Claude response (stop_reason={response.stop_reason})")
+    return text
 
 
 def format_passages_for_context(passages: list) -> str:
@@ -217,15 +235,16 @@ def generate_answer(question: str, passages: list, mode: str = "concise") -> str
     try:
         response = client.messages.create(
             model=ANSWER_MODEL,
-            max_tokens=2048 if mode == "full" else 1024,
+            max_tokens=MAX_TOKENS_FULL if mode == "full" else MAX_TOKENS_CONCISE,
             system=[{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": user_message}],
+            **_EFFORT_KWARGS,
         )
     except Exception as e:
         logger.error("Anthropic API call failed: %s", e, exc_info=True)
         raise
 
-    answer = response.content[0].text
+    answer = _answer_text(response)
     elapsed = time.time() - start
     word_count = len(answer.split())
     logger.info("Answer generated in %.1fs (%d words)", elapsed, word_count)
@@ -246,11 +265,12 @@ def generate_answer(question: str, passages: list, mode: str = "concise") -> str
         try:
             response = client.messages.create(
                 model=ANSWER_MODEL,
-                max_tokens=1024,
+                max_tokens=MAX_TOKENS_CONCISE,
                 system=[{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
                 messages=[{"role": "user", "content": retry_message}],
+                **_EFFORT_KWARGS,
             )
-            answer = response.content[0].text
+            answer = _answer_text(response)
             logger.info("Retry answer: %d words", len(answer.split()))
         except Exception as e:
             logger.error("Retry failed, using original short answer: %s", e)
@@ -289,9 +309,10 @@ def generate_answer_streaming(question: str, passages: list, mode: str = "concis
     try:
         with client.messages.stream(
             model=ANSWER_MODEL,
-            max_tokens=2048 if mode == "full" else 1024,
+            max_tokens=MAX_TOKENS_FULL if mode == "full" else MAX_TOKENS_CONCISE,
             system=[{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": user_message}],
+            **_EFFORT_KWARGS,
         ) as stream:
             for text in stream.text_stream:
                 yield text
