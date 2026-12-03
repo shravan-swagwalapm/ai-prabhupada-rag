@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Claude Answer Generation for AI Prabhupada RAG
-Uses Anthropic Sonnet 4.5 to generate scripture-grounded answers in Prabhupada's teaching style.
+Uses Anthropic Claude (model from ANTHROPIC_MODEL) to generate scripture-grounded answers in Prabhupada's teaching style.
 
 Two modes:
   - concise: ~400 words (3-4 min audio at 120 wpm), optimized for voice synthesis (default for --voice)

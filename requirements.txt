@@ -10,7 +10,7 @@ pydub>=0.25.1
 elevenlabs>=1.0.0
 
 # Phase 5: AI answer generation
-anthropic==0.86.0  # pinned: version verified with claude-sonnet-5-5 on 2026-12-03; unpinned builds pull 2.x
+anthropic==0.86.0  # pinned: verified with claude-sonnet-5-5 on 2026-12-03 (unpinned pulled 2.x). Ceiling: bump only after re-running generate_answer + stream against the live API on the new version.
 
 # Phase 6: Web API
 fastapi>=0.100.0
