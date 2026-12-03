@@ -29,9 +29,8 @@ logger = logging.getLogger(__name__)
 ANSWER_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
 
 # Effort — Claude 4.6+/5.x models think adaptively; "low" keeps answers fast (Sonnet 5.5
-# at low skipped thinking in the 2026-12-03 bake-off: first word ~0.8s). Empty = model default.
-ANSWER_EFFORT = os.getenv("ANTHROPIC_EFFORT", "low")
-_EFFORT_KWARGS = {"output_config": {"effort": ANSWER_EFFORT}} if ANSWER_EFFORT else {}
+# at low skipped thinking in the 2026-12-03 bake-off: first word ~0.8s). 4.6 accepts it too.
+_EFFORT_KWARGS = {"output_config": {"effort": "low"}}
 
 # max_tokens counts thinking + answer on 5.x models, so leave headroom above the word targets.
 MAX_TOKENS_CONCISE = 4096
@@ -154,7 +153,7 @@ def get_anthropic_client():
             return _anthropic_client
         except ImportError:
             raise ImportError(
-                "anthropic package not installed. Run: pip3 install 'anthropic>=0.40.0'"
+                "anthropic package not installed. Run: pip3 install 'anthropic==0.86.0'"
             )
 
 
@@ -174,7 +173,11 @@ def _validate_inputs(question: str, passages: list) -> None:
 
 def _answer_text(response) -> str:
     """Join the text blocks. 5.x responses can start with a `thinking` block, so content[0] is not the answer."""
-    return "".join(block.text for block in response.content if block.type == "text")
+    text = "".join(block.text for block in response.content if block.type == "text")
+    if not text.strip():
+        # Fail loud: callers refund quota on exceptions; an empty string would charge the user for nothing.
+        raise RuntimeError(f"No answer text in Claude response (stop_reason={response.stop_reason})")
+    return text
 
 
 def format_passages_for_context(passages: list) -> str:
