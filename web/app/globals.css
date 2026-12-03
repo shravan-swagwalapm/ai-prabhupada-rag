@@ -3,6 +3,10 @@
 @tailwind utilities;
 
 :root {
+  /* Editorial font variables (loaded via Google Fonts stylesheet with display=swap) */
+  --font-serif: 'Newsreader';
+  --font-sans: 'Plus Jakarta Sans';
+
   /* Backgrounds — Devotional Light */
   --sanctum: #FAF6EF;
   --temple-dark: #F3EAD9;
