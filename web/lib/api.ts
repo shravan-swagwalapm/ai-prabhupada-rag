@@ -207,6 +207,7 @@ export interface QueryStreamCallbacks {
   onPassages?: (passages: Passage[]) => void;
   onAnswerChunk?: (chunk: string) => void;
   onAudioId?: (audioId: string) => void;
+  onAudioStatus?: (status: string) => void;
   onDone?: () => void;
   onError?: (error: string) => void;
   onQuotaExhausted?: (quotaType: string) => void;
@@ -304,7 +305,7 @@ export function queryStream(
                 callbacks.onAudioId?.(data.data as string);
                 break;
               case "audio_status":
-                // Voice unavailable (circuit breaker open)
+                callbacks.onAudioStatus?.(data.data as string);
                 break;
               case "done":
                 if (!doneFired) {

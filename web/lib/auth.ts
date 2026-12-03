@@ -19,21 +19,34 @@ interface AuthResult {
   user: UserInfo;
 }
 
+const pendingGsiButtons: Array<{
+  buttonElementId: string;
+  onSuccess: (user: UserInfo) => void;
+}> = [];
+let gsiCallbackInitialized = false;
+let latestOnSuccess: ((user: UserInfo) => void) | null = null;
+
 /**
  * Initialize Google Sign-In and render the button.
+ * Queues multiple buttons safely if the GSI script is still loading.
  */
 export function initGoogleSignIn(
   buttonElementId: string,
   onSuccess: (user: UserInfo) => void
 ): void {
-  // Load GSI script if not already loaded
   if (typeof window === "undefined") return;
+
+  const google = (window as any).google;
+  if (google?.accounts?.id) {
+    renderGSIButton(buttonElementId, onSuccess);
+    return;
+  }
+
+  pendingGsiButtons.push({ buttonElementId, onSuccess });
 
   const existingScript = document.getElementById("google-gsi-script");
   if (existingScript) {
-    // Script already loaded, just initialize
-    renderGSIButton(buttonElementId, onSuccess);
-    return;
+    return; // onload will flush pendingGsiButtons
   }
 
   const script = document.createElement("script");
@@ -41,7 +54,12 @@ export function initGoogleSignIn(
   script.src = "https://accounts.google.com/gsi/client";
   script.async = true;
   script.defer = true;
-  script.onload = () => renderGSIButton(buttonElementId, onSuccess);
+  script.onload = () => {
+    while (pendingGsiButtons.length > 0) {
+      const next = pendingGsiButtons.shift()!;
+      renderGSIButton(next.buttonElementId, next.onSuccess);
+    }
+  };
   document.head.appendChild(script);
 }
 
@@ -52,27 +70,32 @@ function renderGSIButton(
   const google = (window as any).google;
   if (!google?.accounts?.id) return;
 
-  google.accounts.id.initialize({
-    client_id: GOOGLE_CLIENT_ID,
-    use_fedcm_for_prompt: true,
-    callback: async (response: { credential: string }) => {
-      try {
-        const result = await loginWithGoogle(response.credential);
-        onSuccess(result.user);
-      } catch (err) {
-        // Show inline error so user knows auth failed
-        const el = document.getElementById(buttonElementId);
-        if (el && !el.querySelector(".auth-error")) {
-          const msg = document.createElement("p");
-          msg.className = "auth-error";
-          msg.style.cssText = "color:#C24D2C;font-size:13px;margin-top:8px;text-align:center;";
-          msg.textContent = "Sign-in failed. Please try again.";
-          el.parentElement?.appendChild(msg);
-          setTimeout(() => msg.remove(), 5000);
+  latestOnSuccess = onSuccess;
+
+  if (!gsiCallbackInitialized) {
+    gsiCallbackInitialized = true;
+    google.accounts.id.initialize({
+      client_id: GOOGLE_CLIENT_ID,
+      use_fedcm_for_prompt: true,
+      callback: async (response: { credential: string }) => {
+        try {
+          const result = await loginWithGoogle(response.credential);
+          latestOnSuccess?.(result.user);
+        } catch {
+          const el = document.getElementById(buttonElementId);
+          const container = el?.parentElement;
+          if (container && !container.querySelector(".auth-error")) {
+            const msg = document.createElement("p");
+            msg.className = "auth-error";
+            msg.style.cssText = "color:#B84422;font-size:14px;margin-top:8px;text-align:center;";
+            msg.textContent = "Sign-in failed. Please try again.";
+            container.appendChild(msg);
+            setTimeout(() => msg.remove(), 5000);
+          }
         }
-      }
-    },
-  });
+      },
+    });
+  }
 
   const buttonEl = document.getElementById(buttonElementId);
   if (buttonEl) {

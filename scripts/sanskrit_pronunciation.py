@@ -377,12 +377,15 @@ def _normalize_verse_references(text: str) -> str:
     return text
 
 
+# Pre-sorted once at import time (longest first to avoid partial matches)
+_SORTED_SANSKRIT_TERMS = sorted(SANSKRIT_TERMS.items(), key=lambda x: len(x[0]), reverse=True)
+
+
 def _apply_term_dictionary(text: str) -> str:
     """Replace known Sanskrit terms with phonetic equivalents.
     Sorted by length (longest first) to avoid partial matches.
     """
-    sorted_terms = sorted(SANSKRIT_TERMS.items(), key=lambda x: len(x[0]), reverse=True)
-    for sanskrit, phonetic in sorted_terms:
+    for sanskrit, phonetic in _SORTED_SANSKRIT_TERMS:
         text = text.replace(sanskrit, phonetic)
     return text
 
@@ -397,10 +400,13 @@ def _apply_iast_fallback(text: str) -> str:
 def _clean_for_voice(text: str) -> str:
     """Remove characters that confuse voice synthesis."""
     # Remove markdown formatting
-    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)  # **bold**
-    text = re.sub(r'\*(.+?)\*', r'\1', text)        # *italic*
-    text = re.sub(r'#{1,6}\s+', '', text)            # ### headers
-    text = re.sub(r'`(.+?)`', r'\1', text)           # `code`
+    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)   # **bold**
+    text = re.sub(r'\*(.+?)\*', r'\1', text)         # *italic*
+    text = re.sub(r'#{1,6}\s+', '', text)             # ### headers
+    text = re.sub(r'(?m)^\s*>\s*', '', text)          # > blockquotes
+    text = re.sub(r'(?m)^\s*[-*_]{3,}\s*$', '', text) # --- horizontal rules
+    text = re.sub(r'(?m)^\s*[-*•]\s+', '', text)      # bullet prefixes
+    text = re.sub(r'`(.+?)`', r'\1', text)            # `code`
 
     # Remove brackets and parenthetical asides
     text = re.sub(r'\[([^\]]+)\]', r'\1', text)      # [bracketed]
@@ -412,6 +418,10 @@ def _clean_for_voice(text: str) -> str:
 
     # Replace semicolons with periods (natural pauses)
     text = text.replace(";", ".")
+
+    # Normalize paragraph/line breaks into clean spoken pauses
+    text = re.sub(r'\n{2,}', ' ', text)
+    text = text.replace('\n', ' ')
 
     # Collapse multiple spaces/commas
     text = re.sub(r',\s*,', ',', text)

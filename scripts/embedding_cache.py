@@ -18,17 +18,23 @@ Usage:
     stats = cache.stats()
     print(f"Cache hit rate: {stats['cache_hit_rate']}%")
 """
+import os
 import sqlite3
 import json
 import hashlib
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, List, Dict
+
+_IN_MEM_CACHE_MAX = 512
 
 
 class EmbeddingCache:
     """
-    Persistent cache for query embeddings using SQLite
-    Reduces API costs by 70-95% in typical production usage
+    Persistent cache for query embeddings using SQLite (WAL + thread-local conn)
+    with a fast in-memory LRU layer.
+    Persists in DATA_DIR (Railway volume) when available so cache survives deploys.
     """
 
     def __init__(self, cache_file: str = "embeddings_cache.db"):
@@ -38,13 +44,38 @@ class EmbeddingCache:
         Args:
             cache_file: Name of SQLite database file (default: embeddings_cache.db)
         """
-        # Store cache in project root directory
-        self.db_path = Path(__file__).parent.parent / cache_file
+        data_dir = os.getenv("DATA_DIR")
+        if data_dir and cache_file == "embeddings_cache.db":
+            base_dir = Path(data_dir)
+            base_dir.mkdir(parents=True, exist_ok=True)
+            self.db_path = base_dir / cache_file
+        else:
+            self.db_path = Path(__file__).parent.parent / cache_file
+        self._local = threading.local()
+        self._mem_lock = threading.Lock()
+        self._mem_cache: "OrderedDict[str, List[float]]" = OrderedDict()
         self._init_db()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        """Return a thread-local SQLite connection with WAL mode and busy timeout."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1")
+                return conn
+            except sqlite3.ProgrammingError:
+                self._local.conn = None
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        self._local.conn = conn
+        return conn
 
     def _init_db(self):
         """Initialize database schema if not exists"""
-        conn = sqlite3.connect(str(self.db_path))
+        conn = self._get_conn()
         conn.execute("""
             CREATE TABLE IF NOT EXISTS query_embeddings (
                 query_hash TEXT PRIMARY KEY,
@@ -56,35 +87,30 @@ class EmbeddingCache:
             )
         """)
         conn.commit()
-        conn.close()
 
     def _hash_query(self, query: str) -> str:
-        """
-        Create consistent hash for query (case-insensitive, whitespace-normalized)
-
-        Args:
-            query: Query text
-
-        Returns:
-            MD5 hash of normalized query
-        """
-        # Normalize: lowercase, strip whitespace
+        """Create consistent hash for query (case-insensitive, whitespace-normalized)."""
         normalized = query.strip().lower()
         return hashlib.md5(normalized.encode('utf-8')).hexdigest()
 
+    def _mem_put(self, key: str, embedding: List[float]) -> None:
+        with self._mem_lock:
+            self._mem_cache[key] = embedding
+            self._mem_cache.move_to_end(key)
+            if len(self._mem_cache) > _IN_MEM_CACHE_MAX:
+                self._mem_cache.popitem(last=False)
+
     def get(self, query: str) -> Optional[List[float]]:
-        """
-        Retrieve cached embedding for query
-
-        Args:
-            query: Query text
-
-        Returns:
-            Cached embedding as list of floats, or None if not cached
-        """
+        """Retrieve cached embedding for query (in-memory LRU → SQLite)."""
         query_hash = self._hash_query(query)
 
-        conn = sqlite3.connect(str(self.db_path))
+        with self._mem_lock:
+            mem_hit = self._mem_cache.get(query_hash)
+            if mem_hit is not None:
+                self._mem_cache.move_to_end(query_hash)
+                return mem_hit
+
+        conn = self._get_conn()
         cursor = conn.execute(
             "SELECT embedding FROM query_embeddings WHERE query_hash = ?",
             (query_hash,)
@@ -92,54 +118,37 @@ class EmbeddingCache:
         result = cursor.fetchone()
 
         if result:
-            # Increment access counter and update last accessed time
-            conn.execute("""
-                UPDATE query_embeddings
-                SET access_count = access_count + 1,
-                    last_accessed = CURRENT_TIMESTAMP
-                WHERE query_hash = ?
-            """, (query_hash,))
-            conn.commit()
-
-        conn.close()
-
-        if result:
-            return json.loads(result[0])
+            try:
+                conn.execute("""
+                    UPDATE query_embeddings
+                    SET access_count = access_count + 1,
+                        last_accessed = CURRENT_TIMESTAMP
+                    WHERE query_hash = ?
+                """, (query_hash,))
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass  # Non-critical stats update
+            embedding = json.loads(result[0])
+            self._mem_put(query_hash, embedding)
+            return embedding
         return None
 
     def set(self, query: str, embedding: List[float]):
-        """
-        Store query embedding in cache
-
-        Args:
-            query: Query text
-            embedding: Embedding vector as list of floats
-        """
+        """Store query embedding in memory + SQLite cache."""
         query_hash = self._hash_query(query)
+        self._mem_put(query_hash, embedding)
 
-        conn = sqlite3.connect(str(self.db_path))
+        conn = self._get_conn()
         conn.execute("""
             INSERT OR REPLACE INTO query_embeddings
             (query_hash, query_text, embedding, created_at, access_count, last_accessed)
             VALUES (?, ?, ?, CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP)
         """, (query_hash, query, json.dumps(embedding)))
         conn.commit()
-        conn.close()
 
     def stats(self) -> Dict:
-        """
-        Get cache statistics
-
-        Returns:
-            Dictionary with cache statistics:
-            - total_unique_queries: Number of unique queries cached
-            - total_accesses: Total number of cache lookups
-            - avg_accesses_per_query: Average reuse per query
-            - cache_hit_rate: Percentage of cache hits
-            - api_calls_saved: Number of API calls avoided
-            - cost_saved: Estimated cost savings ($)
-        """
-        conn = sqlite3.connect(str(self.db_path))
+        """Get cache statistics."""
+        conn = self._get_conn()
         cursor = conn.execute("""
             SELECT
                 COUNT(*) as total_queries,
@@ -148,18 +157,14 @@ class EmbeddingCache:
             FROM query_embeddings
         """)
         result = cursor.fetchone()
-        conn.close()
 
         total_queries = result[0] or 0
         total_accesses = result[1] or 0
         avg_accesses = result[2] or 0
 
-        # Calculate cache hit rate
-        # First access is always a miss (API call), subsequent accesses are hits
         api_calls_saved = max(0, total_accesses - total_queries)
         cache_hit_rate = (api_calls_saved / total_accesses * 100) if total_accesses > 0 else 0
 
-        # Voyage AI pricing: ~$0.0012 per query embedding
         cost_per_query = 0.0012
         cost_saved = api_calls_saved * cost_per_query
 
@@ -174,22 +179,17 @@ class EmbeddingCache:
 
     def clear(self):
         """Clear all cached embeddings"""
-        conn = sqlite3.connect(str(self.db_path))
+        with self._mem_lock:
+            self._mem_cache.clear()
+        conn = self._get_conn()
         conn.execute("DELETE FROM query_embeddings")
         conn.commit()
-        conn.close()
 
     def size(self) -> int:
-        """
-        Get number of cached queries
-
-        Returns:
-            Number of unique queries in cache
-        """
-        conn = sqlite3.connect(str(self.db_path))
+        """Get number of cached queries."""
+        conn = self._get_conn()
         cursor = conn.execute("SELECT COUNT(*) FROM query_embeddings")
         result = cursor.fetchone()
-        conn.close()
         return result[0] if result else 0
 
 

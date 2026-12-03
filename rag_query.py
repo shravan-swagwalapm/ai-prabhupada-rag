@@ -9,7 +9,7 @@ Usage:
     python rag_query.py --stats                           # View cache statistics
 
 Pipeline:
-    Question → FAISS Search (0.3s) → [Claude Sonnet 4.5 answer] → [ElevenLabs voice]
+    Question → FAISS Search (0.3s) → [Claude answer] → [ElevenLabs voice]
 """
 import logging
 import sys
@@ -90,7 +90,7 @@ def run_query(query: str, use_ai: bool = False, use_voice: bool = False, top_k: 
     if use_ai:
         print("=" * 80)
         mode = "concise" if use_voice else "full"
-        print(f"\n🤖 Generating answer (Sonnet 4.5, {mode} mode)...\n")
+        print(f"\n🤖 Generating answer (Claude, {mode} mode)...\n")
 
         try:
             from generate_answer import generate_answer_streaming
@@ -136,7 +136,7 @@ def main():
     parser.add_argument(
         "--ai",
         action="store_true",
-        help="Generate AI answer using Claude Sonnet 4.5"
+        help="Generate AI answer using Claude"
     )
     parser.add_argument(
         "--voice",

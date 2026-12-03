@@ -4,8 +4,10 @@ FAISS-accelerated scripture search (Phase 3 Part 2)
 Expected: 50-100x faster than brute-force
 Query time: 10s → 0.1-0.2s
 """
+import gc
 import json
 import logging
+import sqlite3
 import threading
 import time
 import os
@@ -42,6 +44,17 @@ EMBEDDING_MODEL = "voyage-3-large"
 VOYAGE_REQUEST_TIMEOUT = 30  # seconds — fail fast rather than hang
 VOYAGE_MAX_RETRIES = 3
 
+# Thread-local HTTP session for safe keep-alive connection pooling to Voyage AI
+_voyage_local = threading.local()
+
+
+def _get_voyage_session() -> requests.Session:
+    session = getattr(_voyage_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _voyage_local.session = session
+    return session
+
 # Query validation
 MAX_QUERY_LENGTH = 1000
 MAX_TOP_K = 50
@@ -50,7 +63,269 @@ MAX_TOP_K = 50
 _INDEX = None
 _METADATA = None
 _LOADED = False
+_FAISS_MMAP = False
+_METADATA_BACKEND = "none"  # "sqlite" | "json" | "none"
 _LOAD_LOCK = threading.Lock()
+
+
+def _sqlite_ro_uri(path: Path) -> str:
+    """Return a properly percent-encoded read-only SQLite file: URI."""
+    return f"{path.resolve().as_uri()}?mode=ro"
+
+
+class _SqliteMetadataStore:
+    """
+    Low-memory read-only SQLite store for 161K+ scripture chunk metadata rows.
+    Replaces loading a 540 MB JSON file (~1.7 GB Python heap!) with <1 MB RAM
+    and <0.3ms indexed rowid lookups per query.
+    """
+
+    def __init__(self, db_path: Path, count: int) -> None:
+        self.db_path = db_path
+        self._count = count
+        self._local = threading.local()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1")
+                return conn
+            except sqlite3.Error:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._local.conn = None
+        uri = _sqlite_ro_uri(self.db_path)
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+        self._local.conn = conn
+        return conn
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __getitem__(self, idx: int) -> Dict:
+        row = self._get_conn().execute(
+            "SELECT scripture, chunk_id, text FROM chunks WHERE idx = ?",
+            (int(idx),),
+        ).fetchone()
+        if row is None:
+            raise IndexError(f"Metadata index out of range: {idx}")
+        return {"scripture": row[0], "chunk_id": row[1], "text": row[2]}
+
+    def get_many(self, indices: List[int]) -> Dict[int, Dict]:
+        """Batch-fetch metadata for top-K FAISS indices in a single SQLite query."""
+        valid = [int(i) for i in indices if int(i) >= 0]
+        if not valid:
+            return {}
+        placeholders = ",".join("?" for _ in valid)
+        rows = self._get_conn().execute(
+            f"SELECT idx, scripture, chunk_id, text FROM chunks WHERE idx IN ({placeholders})",
+            valid,
+        ).fetchall()
+        return {
+            r[0]: {"scripture": r[1], "chunk_id": r[2], "text": r[3]}
+            for r in rows
+        }
+
+
+def _iter_json_array_streaming(filepath: Path, chunk_size: int = 2 * 1024 * 1024):
+    """Stream-parse a top-level JSON array from disk with O(1) RAM (~4-8 MB peak)."""
+    decoder = json.JSONDecoder()
+    buf = ""
+    pos = 0
+    started = False
+    eof = False
+
+    with open(filepath, "r", encoding="utf-8") as f:
+        while True:
+            # Refill sliding buffer when near the end
+            if not eof and (len(buf) - pos) < (chunk_size // 2):
+                if pos > 0:
+                    buf = buf[pos:]
+                    pos = 0
+                piece = f.read(chunk_size)
+                if piece:
+                    buf += piece
+                else:
+                    eof = True
+
+            # Skip whitespace
+            n = len(buf)
+            while pos < n and buf[pos] in " \t\r\n":
+                pos += 1
+
+            if pos >= n:
+                if eof:
+                    break
+                continue
+
+            if not started:
+                if buf[pos] != "[":
+                    raise ValueError(f"Expected JSON array '[' in {filepath}")
+                started = True
+                pos += 1
+                continue
+
+            ch = buf[pos]
+            if ch == ",":
+                pos += 1
+                continue
+            if ch == "]":
+                break
+
+            try:
+                obj, next_pos = decoder.raw_decode(buf, pos)
+                pos = next_pos
+                yield obj
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                # Need more bytes from file to finish current JSON object
+                if pos > 0:
+                    buf = buf[pos:]
+                    pos = 0
+                piece = f.read(chunk_size)
+                if not piece:
+                    eof = True
+                else:
+                    buf += piece
+
+
+def _build_metadata_sqlite(json_path: Path, db_path: Path) -> int:
+    """One-time OOM-free conversion of metadata.json → metadata.sqlite (<40 MB RAM)."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = db_path.with_suffix(".sqlite.tmp")
+    if tmp_path.exists():
+        tmp_path.unlink(missing_ok=True)
+
+    source_size = json_path.stat().st_size
+    t0 = time.time()
+    logger.info("Building low-RAM SQLite metadata store from %s → %s ...", json_path, db_path)
+    conn = sqlite3.connect(str(tmp_path))
+    try:
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA journal_mode=OFF")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("""
+            CREATE TABLE chunks (
+                idx INTEGER PRIMARY KEY,
+                scripture TEXT NOT NULL,
+                chunk_id TEXT NOT NULL,
+                text TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE meta (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            )
+        """)
+        batch = []
+        count = 0
+        for idx, item in enumerate(_iter_json_array_streaming(json_path)):
+            batch.append((
+                idx,
+                str(item.get("scripture", "Unknown")),
+                str(item.get("chunk_id", "")),
+                str(item.get("text", "")),
+            ))
+            count += 1
+            if len(batch) >= 5000:
+                conn.executemany(
+                    "INSERT INTO chunks (idx, scripture, chunk_id, text) VALUES (?, ?, ?, ?)",
+                    batch,
+                )
+                batch.clear()
+        if batch:
+            conn.executemany(
+                "INSERT INTO chunks (idx, scripture, chunk_id, text) VALUES (?, ?, ?, ?)",
+                batch,
+            )
+            batch.clear()
+        conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('source_size', ?)", (str(source_size),))
+        conn.commit()
+    except Exception:
+        conn.close()
+        tmp_path.unlink(missing_ok=True)
+        raise
+    else:
+        conn.close()
+
+    try:
+        os.replace(tmp_path, db_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    logger.info("Built SQLite metadata store: %d rows in %.2fs", count, time.time() - t0)
+    return count
+
+
+def _load_metadata_store(json_path: Path, expected_count: int):
+    """Load low-RAM SQLite metadata store across ordered candidate dirs, with JSON fallback."""
+    global _METADATA_BACKEND
+    expected_source_size = json_path.stat().st_size
+
+    # Ordered candidate directories: persistent volume first (even on fresh volume where
+    # /data exists but /data/faiss_indexes hasn't been created yet), then json_path.parent
+    candidate_dirs: List[Path] = []
+    if _vol_index_dir and (_vol_index_dir.exists() or _vol_index_dir.parent.exists()):
+        candidate_dirs.append(_vol_index_dir)
+    if json_path.parent not in candidate_dirs:
+        candidate_dirs.append(json_path.parent)
+
+    for sqlite_dir in candidate_dirs:
+        db_path = sqlite_dir / "metadata.sqlite"
+        try:
+            row_count = -1
+            stored_size = -1
+            if db_path.exists() and db_path.stat().st_size > 4096:
+                chk = None
+                try:
+                    chk = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True)
+                    row_count = chk.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+                    meta_row = chk.execute(
+                        "SELECT v FROM meta WHERE k = 'source_size'"
+                    ).fetchone()
+                    stored_size = int(meta_row[0]) if meta_row else -1
+                except Exception as e:
+                    logger.warning("Existing metadata.sqlite invalid (%s), rebuilding...", e)
+                    row_count = -1
+                    stored_size = -1
+                finally:
+                    if chk is not None:
+                        chk.close()
+
+            if row_count != expected_count or stored_size != expected_source_size:
+                row_count = _build_metadata_sqlite(json_path, db_path)
+
+            if row_count == expected_count:
+                _METADATA_BACKEND = "sqlite"
+                return _SqliteMetadataStore(db_path, row_count)
+            logger.warning(
+                "SQLite metadata count mismatch (%d != %d) in %s",
+                row_count, expected_count, sqlite_dir,
+            )
+        except Exception as e:
+            logger.warning("SQLite metadata store unavailable in %s (%s)", sqlite_dir, e)
+
+    # Safe fallback: classic in-memory JSON load
+    logger.warning("All SQLite metadata dirs failed — falling back to in-memory JSON load")
+    with open(json_path) as f:
+        data = json.load(f)
+    _METADATA_BACKEND = "json"
+    return data
+
+
+def get_search_runtime_stats() -> Dict:
+    """Return non-breaking memory/backend diagnostics for /api/health."""
+    return {
+        "faiss_mmap": _FAISS_MMAP,
+        "metadata_backend": _METADATA_BACKEND,
+    }
 
 
 def _get_voyage_api_key() -> str:
@@ -193,22 +468,30 @@ def load_faiss_index():
 
         start = time.time()
 
-        # Try loading pre-built index first (fastest path)
+        # Try memory-mapped pre-built index first (cuts FAISS resident RAM dramatically)
+        global _FAISS_MMAP
         if INDEX_FILE.exists():
             try:
-                logger.info("Loading FAISS index from %s...", INDEX_FILE)
-                _INDEX = faiss.read_index(str(INDEX_FILE))
+                logger.info("Loading FAISS index (mmap) from %s...", INDEX_FILE)
+                mmap_flags = faiss.IO_FLAG_MMAP | faiss.IO_FLAG_READ_ONLY
+                _INDEX = faiss.read_index(str(INDEX_FILE), mmap_flags)
                 _INDEX.nprobe = 10
-            except Exception as e:
-                logger.warning("Pre-built FAISS index failed: %s", e)
-                _INDEX = None
+                _FAISS_MMAP = True
+            except Exception as mmap_err:
+                logger.warning("FAISS mmap load failed (%s), falling back to RAM load...", mmap_err)
+                _FAISS_MMAP = False
+                try:
+                    _INDEX = faiss.read_index(str(INDEX_FILE))
+                    _INDEX.nprobe = 10
+                except Exception as e:
+                    logger.warning("Pre-built FAISS index failed: %s", e)
+                    _INDEX = None
 
         # Fallback: rebuild from portable vectors.npy
         if _INDEX is None and VECTORS_FILE.exists():
             try:
                 logger.info("Rebuilding FAISS index from %s...", VECTORS_FILE)
                 raw = np.fromfile(str(VECTORS_FILE), dtype=np.float32)
-                # Shape metadata: try JSON file, fallback to known dimensions
                 dim = 1024  # Voyage AI voyage-3-large embedding dimension
                 try:
                     with open(VECTORS_META_FILE) as mf:
@@ -218,6 +501,8 @@ def load_faiss_index():
                     logger.info("vectors_meta.json unavailable, using default dim=%d", dim)
                 vectors = raw.reshape(-1, dim)
                 _INDEX = _build_index_from_vectors(vectors)
+                del vectors, raw
+                gc.collect()
             except Exception as e:
                 logger.error("Failed to rebuild FAISS index: %s", e, exc_info=True)
                 _INDEX = None
@@ -232,18 +517,24 @@ def load_faiss_index():
             )
             return None, None
 
-        # Load metadata
+        # Load metadata (low-RAM SQLite store with automatic JSON fallback)
         try:
-            with open(METADATA_FILE) as f:
-                _METADATA = json.load(f)
+            _METADATA = _load_metadata_store(METADATA_FILE, _INDEX.ntotal)
         except Exception as e:
             logger.error("Failed to load metadata: %s", e)
             _INDEX = None
             _METADATA = None
+            _FAISS_MMAP = False
+            global _METADATA_BACKEND
+            _METADATA_BACKEND = "none"
             return None, None
 
+        gc.collect()
         elapsed = time.time() - start
-        logger.info("Loaded %d vectors in %.2fs", _INDEX.ntotal, elapsed)
+        logger.info(
+            "Loaded %d vectors in %.2fs (mmap=%s, metadata=%s)",
+            _INDEX.ntotal, elapsed, _FAISS_MMAP, _METADATA_BACKEND,
+        )
         _LOADED = True
 
     return _INDEX, _METADATA
@@ -276,7 +567,7 @@ def create_embedding(text: str) -> list:
     last_error: Exception = RuntimeError("No attempts made")
     for attempt in range(VOYAGE_MAX_RETRIES):
         try:
-            response = requests.post(
+            response = _get_voyage_session().post(
                 VOYAGE_API_URL,
                 headers=headers,
                 json=payload,
@@ -363,13 +654,21 @@ def search_scriptures_faiss(
 
     logger.debug("FAISS search: %.1fms (%d candidates)", search_time * 1000, search_k)
 
-    # Build results
+    # Build results (batch-fetch if using SQLite store for 1 round-trip)
+    batch_meta = (
+        metadata.get_many([int(i) for i in indices[0] if i >= 0])
+        if hasattr(metadata, "get_many")
+        else None
+    )
     results = []
     for sim, idx in zip(similarities[0], indices[0]):
-        if idx == -1:  # FAISS returns -1 for empty slots
+        if idx < 0:  # FAISS returns -1 for empty slots
             continue
 
-        chunk_meta = metadata[idx]
+        chunk_meta = batch_meta.get(int(idx)) if batch_meta is not None else metadata[int(idx)]
+        if chunk_meta is None:
+            logger.warning("Metadata row missing for FAISS idx=%d", int(idx))
+            continue
 
         # Apply scripture filter if specified
         if scripture_filter and chunk_meta.get("scripture") != scripture_filter:
@@ -427,11 +726,19 @@ def search_with_embedding(
 
     logger.debug("FAISS search: %.1fms (%d candidates)", search_time * 1000, search_k)
 
+    batch_meta = (
+        metadata.get_many([int(i) for i in indices[0] if i >= 0])
+        if hasattr(metadata, "get_many")
+        else None
+    )
     results = []
     for sim, idx in zip(similarities[0], indices[0]):
-        if idx == -1:
+        if idx < 0:
             continue
-        chunk_meta = metadata[idx]
+        chunk_meta = batch_meta.get(int(idx)) if batch_meta is not None else metadata[int(idx)]
+        if chunk_meta is None:
+            logger.warning("Metadata row missing for FAISS idx=%d", int(idx))
+            continue
         if scripture_filter and chunk_meta.get("scripture") != scripture_filter:
             continue
         results.append({
