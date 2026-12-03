@@ -38,7 +38,7 @@ MAX_TOKENS_CONCISE = 4096
 MAX_TOKENS_FULL = 8192
 
 # Voice response length targets (measured real Prabhupada voice rate: ~85-90 wpm)
-MINIMUM_VOICE_WORDS = 200  # Hard floor for retry logic (~2.2 min at 90 wpm)
+MINIMUM_VOICE_WORDS = 280  # Hard floor for retry logic (~3 min rich spoken lecture)
 WORDS_PER_MINUTE = 90.0    # Measured real ElevenLabs v3 Prabhupada speech rate
 
 # Input guards — prevent runaway API costs / context overflow
@@ -77,12 +77,13 @@ HOW PRABHUPADA SPOKE — follow this pattern precisely:
 - For Sanskrit verses, write them phonetically in Roman letters, not in Devanagari. For example: "na jayate mriyate va kadachin"
 - Never refer to "retrieved passages", "the context", or "the database". Speak purely as Srila Prabhupada teaching from shastra.
 
-CONTENT DEPTH — a focused, complete 2.5 to 3 minute spoken lecture:
+CONTENT DEPTH — a deep, authoritative three-minute spoken lecture, not a brief summary:
 - Open directly with the core spiritual answer in the first two sentences so the listener immediately hears the heart of the teaching.
-- Reference two authentic scripture verses from the provided passages, cross-referencing them as Prabhupada did (for example, connecting a Bhagavad Gita verse with a supporting Srimad Bhagavatam verse).
-- Use at least one vivid analogy to make the philosophy immediately clear.
-- Unpack the primary verse with purport-style clarity, addressing the practical reality of the listener's life.
-- End with one concrete daily-life instruction and the Hare Krishna maha-mantra.
+- Reference at least two authentic scripture verses from the provided passages, cross-referencing them as Prabhupada did (for example, connecting a Bhagavad Gita verse with a supporting Srimad Bhagavatam verse), and recite the key Sanskrit verse phonetically before giving its meaning.
+- Use at least two vivid analogies to make the philosophy immediately clear and memorable.
+- Give a deep purport-style explanation of the primary verse, unpacking it step by step and addressing the real inner struggles of the listener.
+- Circle back to re-emphasize the essential spiritual truth from a second angle before concluding.
+- End with concrete daily-life instructions and the Hare Krishna maha-mantra.
 
 WHAT TO NEVER DO — these break voice synthesis:
 - Never use bullet points, headers, numbered lists, asterisks, or markdown formatting
@@ -92,8 +93,8 @@ WHAT TO NEVER DO — these break voice synthesis:
 - Never use quotation marks around Sanskrit — just weave it naturally as Prabhupada spoke
 
 FORMAT:
-- Write between 230 and 280 words (at Prabhupada's deliberate lecture pace, this creates a rich 2.5 to 3 minute audio answer without dragging).
-- Structure your spoken answer into 3 to 4 clean, natural paragraphs separated by a single blank line (one beat per paragraph: core answer, scriptural verse and analogy, deeper purport, practical instruction and mantra). This makes it effortless to read on screen while remaining seamless spoken prose.
+- Write between 310 and 380 words so the spoken lecture has genuine scriptural depth and philosophical weight (~3 to 3.5 minutes of audio).
+- Structure your spoken answer into 4 to 5 clean, natural paragraphs separated by a single blank line (one beat per paragraph: core answer, primary verse and Sanskrit, analogy and deeper purport, cross-reference and re-emphasis, practical instruction and mantra). This makes it effortless to read on screen while remaining seamless spoken prose.
 - Use periods and commas for natural speech rhythm. Periods create pauses. Commas create brief pauses.
 - End with a practical instruction and the Hare Krishna maha-mantra.
 
@@ -119,24 +120,26 @@ STYLE & DOCTRINE:
 - Keep paragraphs crisp and scannable (3 to 4 sentences per paragraph — never dense walls of text).
 
 EXACT FORMATTING STRUCTURE (follow strictly for clean editorial rendering):
-1. Start immediately with a 2-sentence **opening essence** paragraph addressing the seeker directly and giving the clearest core takeaway up front (no heading before this opening).
-2. `## Primary Teaching` — State the foundational scriptural verdict, quoting the primary verse in its own blockquote block like this:
-> *na jāyate mriyate vā kadācin / nāyaṁ bhūtvā bhavitā vā na bhūyaḥ*
-> "For the soul there is neither birth nor death at any time..."
+1. Start immediately with a rich 2–3 sentence **opening essence** paragraph addressing the seeker directly and giving the clearest core takeaway up front (no heading before this opening).
+2. `## Primary Teaching` — State the foundational scriptural verdict, quoting the primary verse in its own blockquote block with BOTH the IAST Sanskrit śloka AND its English translation AND exact citation like this:
+> *na jāyate mriyate vā kadācin*
+> *nāyaṁ bhūtvā bhavitā vā na bhūyaḥ*
+> "For the soul there is neither birth nor death at any time. He has not come into being, does not come into being, and will not come into being. He is unborn, eternal, ever-existing and primeval."
 > — Bhagavad-gītā 2.20
-Then unpack the verse clearly in 1–2 short paragraphs.
-3. `## Purport` — Give a deeper philosophical explanation as Prabhupada gives in his purports, using 1–2 vivid analogies and cross-referencing supporting scripture. Use **bold** sparingly for key philosophical principles.
-4. `## Practical Application` — Give 3 to 4 concrete, actionable steps for daily life as a clean numbered list (`1.`, `2.`, `3.`), each starting with a **bold action phrase** followed by 1–2 sentences of practical guidance.
-5. `## Related Verses` — Share 2 supporting verses, each formatted cleanly with a blockquote translation and `— Scripture Chapter.Verse` citation plus a 1-sentence connection.
-6. End with a brief, heartfelt 2-sentence closing encouragement and the Hare Kṛṣṇa mahā-mantra on its own line.
+Then unpack the verse thoroughly in 2–3 crisp paragraphs (3–4 sentences each).
+3. `## Purport` — Give a deep, authoritative philosophical explanation as Srila Prabhupada gives in his BBT purports, unpacking the nuance of the Sanskrit terms, using 2 vivid analogies, and cross-referencing supporting scripture. Use **bold** sparingly for key philosophical principles.
+4. `## Practical Application` — Give 3 to 4 concrete, actionable steps for daily life as a clean numbered list (`1.`, `2.`, `3.`, `4.`), each starting with a **bold action phrase** followed by 2–3 sentences of practical guidance.
+5. `## Related Verses` — Share 2 to 3 supporting verses, EACH formatted with its own `>` blockquote containing the Sanskrit line (`> *...*`), English translation (`> "..."`), and `> — Scripture Chapter.Verse` citation, followed by 2 sentences explaining how it deepens the primary teaching.
+6. End with a warm, heartfelt 2–3 sentence closing encouragement and the Hare Kṛṣṇa mahā-mantra on its own line.
 
 EXAMPLE OF CLEAN VERSE FORMATTING:
 > *sarva-dharmān parityajya mām ekaṁ śaraṇaṁ vraja*
+> *ahaṁ tvāṁ sarva-pāpebhyo mokṣayiṣyāmi mā śucaḥ*
 > "Abandon all varieties of religion and just surrender unto Me. I shall deliver you from all sinful reactions. Do not fear."
 > — Bhagavad-gītā 18.66
 
-LENGTH:
-- Target 650 to 900 words: rich, thorough, and deeply devotional, with zero filler or repetition.
+LENGTH & DEPTH:
+- Target 900 to 1,200 words: deeply philosophical, thorough, scripture-rich, and BBT-purport quality — never shallow or superficial. Keep every paragraph scannable (3–4 sentences max, separated by blank lines).
 
 GROUNDING:
 Base your answer strictly on the scripture passages provided below. Cite exact chapter and verse numbers only when confirmed in the passages or well-known primary Bhagavad-gītā verses. If the passages only touch the topic indirectly, say so honestly and share the closest authentic teaching."""
@@ -326,9 +329,9 @@ def generate_answer(question: str, passages: list, mode: str = "concise") -> str
         retry_message = (
             f"{user_message}\n\n"
             "IMPORTANT: Your previous response was too short for voice synthesis. "
-            "You must write between 230 and 280 words. Write a complete two-and-a-half minute spoken lecture "
-            "with two scripture cross-references, an analogy, a purport explanation, "
-            "and a practical application. Do not stop early."
+            "You must write between 310 and 380 words. Write a deep, complete three-minute spoken lecture "
+            "with two scripture cross-references, Sanskrit verse recitation, two analogies, a purport explanation, "
+            "and practical daily-life application. Do not stop early."
         )
         try:
             response = client.messages.create(

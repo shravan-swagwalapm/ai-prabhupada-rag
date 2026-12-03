@@ -117,14 +117,17 @@ export default function Home() {
         gestureAudioRef.current.pause();
         gestureAudioRef.current.src = "";
       }
-      // Unlock HTMLAudioElement synchronously inside user click gesture for iOS Safari autoplay
+      // Unlock HTMLAudioElement synchronously inside user click gesture for iOS Safari autoplay.
+      // Guard pause() with src.startsWith("data:") so a fast cached audioId swap is NEVER paused!
       if (voiceEnabled) {
         const silentAudio = new Audio(
           "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA"
         );
         silentAudio.play().then(() => {
-          silentAudio.pause();
-          silentAudio.currentTime = 0;
+          if (silentAudio.src.startsWith("data:")) {
+            silentAudio.pause();
+            silentAudio.currentTime = 0;
+          }
         }).catch(() => {
           // Non-fatal; AudioPlayer falls back to manual play button
         });

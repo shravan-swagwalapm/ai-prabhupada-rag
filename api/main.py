@@ -898,8 +898,8 @@ async def query_scriptures(
         user_id[:8], req.question[:60], req.top_k, req.include_voice,
     )
 
-    # ── Exact-match history cache (zero-cost DB lookup) ──────────────────
-    cached_answer = find_cached_answer(user_id, req.question)
+    # ── Exact-match history cache (zero-cost DB lookup, mode-matched) ────
+    cached_answer = find_cached_answer(user_id, req.question, mode=mode)
     if cached_answer and (not req.include_voice or _has_live_audio(cached_answer.get("audio_id"))):
         logger.info("Exact-match cache HIT for user=%s question='%s...'", user_id[:8], req.question[:40])
         refund_quota(user_id, mode)
@@ -1120,8 +1120,8 @@ async def query_stream(
         user_id[:8], question[:60], top_k, include_voice,
     )
 
-    # ── Step 0: Exact-match history cache (zero-cost DB lookup) ──────────
-    cached_answer = find_cached_answer(user_id, question)
+    # ── Step 0: Exact-match history cache (zero-cost DB lookup, mode-matched) ──
+    cached_answer = find_cached_answer(user_id, question, mode=mode)
     if cached_answer and (not include_voice or _has_live_audio(cached_answer.get("audio_id"))):
         logger.info("Exact-match cache HIT for user=%s question='%s...'", user_id[:8], question[:40])
         refund_quota(user_id, mode)

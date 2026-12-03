@@ -108,18 +108,31 @@ function countSanskritWords(text: string): number {
 }
 
 /**
- * Strip leading/trailing italic asterisks from a standalone or multi-line verse line
- * (handles both "*single line*" and multi-line "*first line\n...last line*").
+ * Strip leading/trailing italic asterisks and outer quote marks from a verse line
+ * (handles "*na jāyate*", multi-line "*line1\nline2*", and '*"tasmad asaktah..."*').
  */
 function stripOuterItalics(line: string): string {
   let t = line.trim();
   if (t.startsWith("*") && !t.startsWith("**")) {
-    t = t.slice(1);
+    t = t.slice(1).trim();
   }
   if (t.endsWith("*") && !t.endsWith("**")) {
-    t = t.slice(0, -1);
+    t = t.slice(0, -1).trim();
   }
-  return t.trim();
+  return t;
+}
+
+/** True if a line is explicitly italicized as a Sanskrit śloka (e.g., "*na jāyate...*" or '*"tasmad..."*'). */
+function isItalicSanskritLine(rawLine: string): boolean {
+  const t = rawLine.trim();
+  const hasItalicMarker = (t.startsWith("*") && !t.startsWith("**")) || (t.endsWith("*") && !t.endsWith("**"));
+  if (!hasItalicMarker) return false;
+  const cleaned = stripOuterItalics(t).replace(/^[""\u201c]|[""\u201d]$/g, "").trim();
+  if (cleaned.length < 12) return false;
+  const words = tokenize(cleaned);
+  if (words.length < 3) return false;
+  // Explicit italic line inside blockquote or standalone with <= 1 English function word is Sanskrit
+  return countEnglish(words) <= 1;
 }
 
 /**
@@ -271,8 +284,9 @@ function parseBlocks(text: string): Block[] {
       if (!inner) continue;
       if (isVerseReference(inner)) {
         blocks.push({ type: "verse-ref", text: inner.replace(/^[—–-]\s*/, "") });
-      } else if (isSanskritVerse(inner)) {
-        blocks.push({ type: "verse", text: stripOuterItalics(inner) });
+      } else if (isItalicSanskritLine(inner) || isSanskritVerse(inner)) {
+        const cleanedVerse = stripOuterItalics(inner).replace(/^[""\u201c]|[""\u201d]$/g, "").trim();
+        blocks.push({ type: "verse", text: cleanedVerse });
       } else {
         blocks.push({
           type: "translation",
@@ -354,10 +368,11 @@ function parseBlocks(text: string): Block[] {
       continue;
     }
 
-    // Standalone Sanskrit verse line (handles italic *sanskrit* too)
-    if (isSanskritVerse(trimmed)) {
+    // Standalone Sanskrit verse line (handles italic *sanskrit* and *"sanskrit"* too)
+    if (isItalicSanskritLine(trimmed) || isSanskritVerse(trimmed)) {
       flushAll();
-      blocks.push({ type: "verse", text: stripOuterItalics(trimmed) });
+      const cleanedVerse = stripOuterItalics(trimmed).replace(/^[""\u201c]|[""\u201d]$/g, "").trim();
+      blocks.push({ type: "verse", text: cleanedVerse });
       continue;
     }
 
@@ -379,7 +394,7 @@ function mergeVerseCards(blocks: Block[]): Block[] {
     const block = blocks[i];
 
     if (block.type === "verse" || block.type === "quote") {
-      const lines: string[] = [block.type === "quote" ? `\u201c${block.text}\u201d` : block.text];
+      const lines: string[] = [block.text.replace(/^[""\u201c]|[""\u201d]$/g, "").trim()];
       let translation: string | undefined;
       let ref: string | undefined;
       i++;
@@ -387,7 +402,7 @@ function mergeVerseCards(blocks: Block[]): Block[] {
       while (i < blocks.length) {
         const next = blocks[i];
         if (next.type === "verse" || next.type === "quote") {
-          lines.push(next.type === "quote" ? `\u201c${next.text}\u201d` : next.text);
+          lines.push(next.text.replace(/^[""\u201c]|[""\u201d]$/g, "").trim());
           i++;
         } else if (next.type === "translation") {
           // Concatenate multi-line blockquote translations into the same verse card
@@ -615,7 +630,13 @@ function highlightSanskrit(text: string): React.ReactNode {
 export default function RichAnswer({ text, mode = "text", isStreaming }: Props) {
   const blocks = useMemo(() => {
     if (!text) return [];
-    return mode === "voice" ? splitVoiceText(text) : parseBlocks(text);
+    if (mode === "voice") return splitVoiceText(text);
+    // Guard against legacy single-paragraph cached blobs with no line breaks or markdown headers:
+    // automatically format into readable paragraphs instead of a 20-line wall of text!
+    if (!text.includes("\n\n") && !text.includes("# ") && text.length > 420) {
+      return splitVoiceText(text);
+    }
+    return parseBlocks(text);
   }, [text, mode]);
 
   if (!text && !isStreaming) return null;
@@ -673,16 +694,26 @@ export default function RichAnswer({ text, mode = "text", isStreaming }: Props) 
               <blockquote key={i} className="verse-card my-6 px-5 py-4 sm:px-6 sm:py-5">
                 <div className="space-y-3">
                   {block.lines.length > 0 && (
-                    <div className="space-y-1">
-                      {block.lines.map((line, j) => (
-                        <p
-                          key={j}
-                          className="font-serif italic text-[1.05rem] leading-relaxed"
-                          style={{ color: "var(--sanskrit-ink)" }}
-                        >
-                          {line}
-                        </p>
-                      ))}
+                    <div className="space-y-1.5">
+                      <p
+                        className="text-[0.7rem] font-sans font-bold uppercase tracking-[0.14em]"
+                        style={{ color: "var(--gold-dim)" }}
+                      >
+                        Sanskrit Verse
+                      </p>
+                      <div className="space-y-1">
+                        {block.lines.map((line, j) => (
+                          <p
+                            key={j}
+                            className="font-serif italic text-[1.08rem] leading-relaxed font-medium"
+                            style={{ color: "var(--sanskrit-ink)" }}
+                          >
+                            {j === 0 ? "\u201c" : ""}
+                            {line}
+                            {j === block.lines.length - 1 ? "\u201d" : ""}
+                          </p>
+                        ))}
+                      </div>
                     </div>
                   )}
                   {block.translation && (
@@ -691,7 +722,7 @@ export default function RichAnswer({ text, mode = "text", isStreaming }: Props) 
                       style={{
                         color: "var(--text-primary)",
                         borderTop:
-                          block.lines.length > 0 ? "1px solid rgba(201,168,76,0.22)" : undefined,
+                          block.lines.length > 0 ? "1px solid rgba(201,168,76,0.24)" : undefined,
                         paddingTop: block.lines.length > 0 ? "0.75rem" : undefined,
                       }}
                     >
@@ -704,8 +735,8 @@ export default function RichAnswer({ text, mode = "text", isStreaming }: Props) 
                         className="inline-block px-2.5 py-0.5 rounded-full text-[0.78rem] font-sans font-semibold uppercase tracking-wider"
                         style={{
                           color: "var(--gold-dim)",
-                          background: "rgba(201,168,76,0.14)",
-                          border: "1px solid rgba(201,168,76,0.28)",
+                          background: "rgba(201,168,76,0.16)",
+                          border: "1px solid rgba(201,168,76,0.32)",
                         }}
                       >
                         {block.ref}
