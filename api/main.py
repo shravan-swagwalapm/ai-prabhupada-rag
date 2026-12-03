@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import asyncio
+import queue
 from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -82,9 +83,20 @@ _faq_data: Dict[str, dict] = {}  # normalized question -> {answer_text, passages
 _elevenlabs_breaker = CircuitBreaker()
 
 # ── Audio job registry (bounded to prevent unbounded memory growth) ───────────
-_audio_jobs: Dict[str, dict] = {}  # audio_id -> {"status": "pending"|"streaming"|"ready"|"error"|"unavailable", "bytes_ready": int}
-_MAX_AUDIO_JOBS = 500              # Evict oldest entries when this is exceeded
+# audio_id -> {
+#   "status": "pending"|"streaming"|"ready"|"error"|"unavailable",
+#   "bytes_ready": int,
+#   "buffer": Optional[bytearray],   # held ONLY while actively streaming; cleared on ready/error
+#   "waiters": list[tuple[asyncio.AbstractEventLoop, asyncio.Event]],
+# }
+_audio_jobs: Dict[str, dict] = {}
+_MAX_AUDIO_JOBS = 500
 _audio_jobs_lock = threading.Lock()
+
+# Disk cache cap for AUDIO_CACHE_DIR (prevents Railway volume exhaustion)
+_AUDIO_CACHE_MAX_BYTES = int(os.getenv("AUDIO_CACHE_MAX_MB", "500")) * 1024 * 1024
+_last_audio_prune_ts = 0.0
+_audio_prune_lock = threading.Lock()
 
 # ── Thread pool for voice synthesis (bounded concurrency) ─────────────────────
 _voice_executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="voice")
@@ -107,6 +119,15 @@ ALLOWED_ORIGINS = [
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _notify_audio_waiters_locked(job: dict) -> None:
+    """Signal all asyncio stream consumers waiting on new bytes/status. Caller must hold _audio_jobs_lock."""
+    for loop, event in list(job.get("waiters", ())):
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            pass
+
+
 def _store_audio_job(audio_id: str, status: str, bytes_ready: int = 0) -> None:
     """Store an audio job, evicting the oldest entry if at capacity."""
     with _audio_jobs_lock:
@@ -114,23 +135,130 @@ def _store_audio_job(audio_id: str, status: str, bytes_ready: int = 0) -> None:
             oldest_key = next(iter(_audio_jobs))
             del _audio_jobs[oldest_key]
             logger.debug("Evicted oldest audio job to stay under limit")
-        _audio_jobs[audio_id] = {"status": status, "bytes_ready": bytes_ready}
+        _audio_jobs[audio_id] = {
+            "status": status,
+            "bytes_ready": bytes_ready,
+            "buffer": bytearray() if status in ("pending", "streaming") else None,
+            "waiters": [],
+        }
+
+
+def _append_audio_bytes(audio_id: str, chunk: bytes, total_bytes: int) -> None:
+    """Append newly synthesized MP3 bytes to the live buffer and wake waiting HTTP streams immediately."""
+    with _audio_jobs_lock:
+        job = _audio_jobs.get(audio_id)
+        if job is None:
+            return
+        buf = job.get("buffer")
+        if buf is not None:
+            buf.extend(chunk)
+        job["status"] = "streaming"
+        job["bytes_ready"] = total_bytes
+        _notify_audio_waiters_locked(job)
 
 
 def _update_audio_job(audio_id: str, status: str, bytes_ready: int = 0) -> None:
     with _audio_jobs_lock:
-        if audio_id in _audio_jobs:
-            _audio_jobs[audio_id]["status"] = status
-            _audio_jobs[audio_id]["bytes_ready"] = bytes_ready
+        job = _audio_jobs.get(audio_id)
+        if job is not None:
+            job["status"] = status
+            job["bytes_ready"] = bytes_ready
+            # Release in-memory byte buffer once terminal AND no active stream consumers remain
+            if status in ("ready", "error", "unavailable") and not job.get("waiters"):
+                job["buffer"] = None
+            _notify_audio_waiters_locked(job)
         else:
-            _audio_jobs[audio_id] = {"status": status, "bytes_ready": bytes_ready}
+            _audio_jobs[audio_id] = {
+                "status": status,
+                "bytes_ready": bytes_ready,
+                "buffer": bytearray() if status in ("pending", "streaming") else None,
+                "waiters": [],
+            }
 
 
 def _get_audio_job(audio_id: str) -> Optional[dict]:
-    """Return the audio job dict, or None if not found."""
+    """Return a shallow metadata copy of the audio job dict, or None if not found."""
     with _audio_jobs_lock:
         job = _audio_jobs.get(audio_id)
-        return dict(job) if job is not None else None
+        if job is None:
+            return None
+        return {"status": job["status"], "bytes_ready": job["bytes_ready"]}
+
+
+def _read_audio_buffer_slice(audio_id: str, offset: int) -> tuple[str, bytes]:
+    """Read any buffered bytes past `offset` and current status atomically."""
+    with _audio_jobs_lock:
+        job = _audio_jobs.get(audio_id)
+        if job is None:
+            return "missing", b""
+        buf = job.get("buffer")
+        data = bytes(buf[offset:]) if (buf is not None and len(buf) > offset) else b""
+        return job["status"], data
+
+
+def _register_audio_waiter(audio_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> bool:
+    with _audio_jobs_lock:
+        job = _audio_jobs.get(audio_id)
+        if job is None:
+            return False
+        job["waiters"].append((loop, event))
+        return True
+
+
+def _unregister_audio_waiter(audio_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+    with _audio_jobs_lock:
+        job = _audio_jobs.get(audio_id)
+        if job is None:
+            return
+        try:
+            job["waiters"].remove((loop, event))
+        except ValueError:
+            pass
+        if not job["waiters"] and job["status"] in ("ready", "error", "unavailable"):
+            job["buffer"] = None
+
+
+def _prune_audio_cache_if_needed() -> None:
+    """Keep AUDIO_CACHE_DIR under _AUDIO_CACHE_MAX_BYTES by evicting oldest completed MP3s (>1h old)."""
+    global _last_audio_prune_ts
+    now = time.time()
+    if now - _last_audio_prune_ts < 600:  # At most once every 10 minutes
+        return
+    if not _audio_prune_lock.acquire(blocking=False):
+        return
+    try:
+        _last_audio_prune_ts = now
+        mp3_files = []
+        total_size = 0
+        for p in AUDIO_CACHE_DIR.glob("*.mp3"):
+            if p.name.endswith(".partial.mp3"):
+                continue
+            try:
+                st = p.stat()
+                total_size += st.st_size
+                mp3_files.append((st.st_mtime, st.st_size, p))
+            except OSError:
+                continue
+        if total_size <= _AUDIO_CACHE_MAX_BYTES:
+            return
+        target = int(_AUDIO_CACHE_MAX_BYTES * 0.85)
+        mp3_files.sort(key=lambda item: item[0])  # oldest first
+        removed = 0
+        for mtime, size, p in mp3_files:
+            if total_size <= target:
+                break
+            if now - mtime < 3600:
+                continue  # Never evict recently generated audio
+            try:
+                p.unlink(missing_ok=True)
+                total_size -= size
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            logger.info("Pruned %d old cached MP3s (remaining: %.1f MB)", removed, total_size / (1024 * 1024))
+    finally:
+        _audio_prune_lock.release()
 
 
 def _is_rate_limited(client_ip: str) -> bool:
@@ -254,9 +382,9 @@ app = FastAPI(
     title="Prabhupada AI RAG API",
     description=(
         "Spiritual question-answering powered by FAISS search, "
-        "Claude Sonnet 4.5, and Prabhupada's voice"
+        "Claude, and Prabhupada's voice"
     ),
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
@@ -289,7 +417,11 @@ async def rate_limit_middleware(request: Request, call_next):
                     ),
                 },
             )
-    return await call_next(request)
+    response = await call_next(request)
+    # Immutable cache headers for hashed Next.js static assets
+    if request.url.path.startswith("/_next/static/") and response.status_code == 200:
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
 
 
 # ── Request / Response models ─────────────────────────────────────────────────
@@ -323,11 +455,87 @@ class QueryResponse(BaseModel):
     message: Optional[str] = None
 
 
-# ── Audio background task ─────────────────────────────────────────────────────
+# ── Audio background tasks (standard + sentence-pipelined) ───────────────────
 
-def generate_audio_background(audio_id: str, text: str) -> None:
-    """Background task: stream voice audio chunks to disk with circuit breaker protection."""
-    # Check circuit breaker before attempting synthesis
+_TTS_ABORT_SENTINEL = object()
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s+|\n+)")
+
+
+class _SentenceChunker:
+    """Accumulates streamed LLM tokens and yields natural sentence-aligned TTS chunks.
+
+    Chunk 1 flushes early (~140 chars on first sentence/paragraph boundary) so
+    ElevenLabs starts speaking ~1.5-2s after the first Claude token. Subsequent
+    chunks flush at ~360 chars to preserve natural multi-sentence prosody.
+    """
+
+    def __init__(self, first_min_chars: int = 140, next_min_chars: int = 360) -> None:
+        self._buf = ""
+        self._first_min = first_min_chars
+        self._next_min = next_min_chars
+        self._emitted = 0
+
+    def feed(self, token: str) -> List[str]:
+        self._buf += token
+        out: List[str] = []
+        while True:
+            threshold = self._first_min if self._emitted == 0 else self._next_min
+            # Paragraph break early flush when enough text is buffered
+            para_idx = self._buf.find("\n\n")
+            if para_idx >= 90 and (self._emitted == 0 or para_idx >= threshold - 80):
+                segment = self._buf[:para_idx].strip()
+                self._buf = self._buf[para_idx + 2:]
+                if segment:
+                    out.append(segment)
+                    self._emitted += 1
+                continue
+
+            if len(self._buf) < threshold:
+                break
+
+            # Find the last sentence boundary at or past threshold (or first after threshold)
+            split_pos = -1
+            for m in _SENTENCE_BOUNDARY_RE.finditer(self._buf):
+                if m.start() >= threshold:
+                    split_pos = m.end()
+                    break
+            if split_pos == -1:
+                # Don't let buffer grow unbounded if punctuation is missing
+                if len(self._buf) >= threshold + 220:
+                    last_space = self._buf.rfind(" ", threshold, threshold + 220)
+                    split_pos = last_space + 1 if last_space > 0 else threshold + 200
+                else:
+                    break
+
+            segment = self._buf[:split_pos].strip()
+            self._buf = self._buf[split_pos:]
+            if segment:
+                out.append(segment)
+                self._emitted += 1
+        return out
+
+    def flush(self) -> Optional[str]:
+        rem = self._buf.strip()
+        self._buf = ""
+        return rem if rem else None
+
+
+def _has_live_audio(audio_id: Optional[str]) -> bool:
+    """Return True if an audio_id has a real MP3 on disk or an active streaming/ready job."""
+    if not audio_id:
+        return False
+    job = _get_audio_job(audio_id)
+    if job is not None and job["status"] in ("streaming", "ready"):
+        return True
+    return (AUDIO_CACHE_DIR / f"{audio_id}.mp3").exists()
+
+
+def generate_audio_background(
+    audio_id: str,
+    text: str,
+    on_ready=None,
+) -> None:
+    """Background task: stream voice audio chunks to disk + memory buffer with circuit breaker."""
     if _elevenlabs_breaker.is_open():
         logger.warning("ElevenLabs circuit breaker is OPEN, skipping audio %s", audio_id)
         _update_audio_job(audio_id, "unavailable")
@@ -346,13 +554,18 @@ def generate_audio_background(audio_id: str, text: str) -> None:
                 f.write(chunk)
                 f.flush()
                 bytes_written += len(chunk)
-                _update_audio_job(audio_id, "streaming", bytes_ready=bytes_written)
+                _append_audio_bytes(audio_id, chunk, bytes_written)
 
-        # Rename partial to final atomically
         partial_path.rename(final_path)
         _update_audio_job(audio_id, "ready", bytes_ready=bytes_written)
         _elevenlabs_breaker.record_success()
         logger.info("Audio ready: %s (%d bytes)", audio_id, bytes_written)
+        if on_ready is not None:
+            try:
+                on_ready()
+            except Exception as cb_err:
+                logger.warning("Audio on_ready callback failed: %s", cb_err)
+        _prune_audio_cache_if_needed()
 
     except FileNotFoundError as e:
         logger.warning("Voice not configured: %s", e)
@@ -367,12 +580,141 @@ def generate_audio_background(audio_id: str, text: str) -> None:
         _update_audio_job(audio_id, "error", bytes_ready=bytes_written)
 
 
+def generate_audio_pipelined(
+    audio_id: str,
+    text_queue: "queue.Queue",
+    abort_event: threading.Event,
+    on_ready_holder: Optional[dict] = None,
+) -> None:
+    """
+    Sentence-pipelined voice synthesizer.
+    Reads text chunks from `text_queue` WHILE Claude is still streaming, synthesizes
+    each chunk sequentially via ElevenLabs (passing `previous_text` for prosody
+    continuity), strips secondary ID3v2 headers cleanly even across split TCP reads,
+    and pushes bytes directly to waiting HTTP streams with zero polling lag.
+    """
+    if _elevenlabs_breaker.is_open():
+        logger.warning("ElevenLabs circuit breaker is OPEN, skipping pipelined audio %s", audio_id)
+        _update_audio_job(audio_id, "unavailable")
+        return
+
+    partial_path = AUDIO_CACHE_DIR / f"{audio_id}.partial.mp3"
+    final_path = AUDIO_CACHE_DIR / f"{audio_id}.mp3"
+    bytes_written = 0
+    chunk_index = 0
+    prev_text: Optional[str] = None
+    t_start = time.monotonic()
+
+    try:
+        from voice_synthesizer import synthesize_speech_streaming, id3v2_header_length
+
+        with open(partial_path, "wb") as f:
+            while True:
+                if abort_event.is_set():
+                    raise _PipelinedAbort("Client disconnected or upstream aborted")
+                item = text_queue.get(timeout=150)
+                if abort_event.is_set() or item is _TTS_ABORT_SENTINEL:
+                    raise _PipelinedAbort("Upstream aborted pipelined TTS")
+                if item is None:
+                    break
+                segment = str(item).strip()
+                if not segment:
+                    continue
+
+                if chunk_index == 0:
+                    _update_audio_job(audio_id, "streaming", bytes_ready=bytes_written)
+
+                # Accumulate leading bytes on chunk 1+ until any split ID3v2 tag is stripped
+                strip_pending = chunk_index > 0
+                hdr_buf = bytearray()
+
+                for raw_chunk in synthesize_speech_streaming(segment, previous_text=prev_text):
+                    if abort_event.is_set():
+                        raise _PipelinedAbort("Aborted mid-ElevenLabs stream")
+
+                    if strip_pending:
+                        hdr_buf.extend(raw_chunk)
+                        hdr_len = id3v2_header_length(bytes(hdr_buf))
+                        if hdr_len == -1:
+                            continue  # Need more bytes to read 10-byte ID3v2 header
+                        if hdr_len > 0 and len(hdr_buf) < hdr_len:
+                            continue  # Need more bytes to skip full ID3v2 tag
+                        data = bytes(hdr_buf[hdr_len:]) if hdr_len > 0 else bytes(hdr_buf)
+                        hdr_buf.clear()
+                        strip_pending = False
+                    else:
+                        data = raw_chunk
+
+                    if not data:
+                        continue
+                    f.write(data)
+                    f.flush()
+                    if bytes_written == 0:
+                        logger.info(
+                            "Pipelined audio first byte: %s in %.2fs",
+                            audio_id, time.monotonic() - t_start,
+                        )
+                    bytes_written += len(data)
+                    _append_audio_bytes(audio_id, data, bytes_written)
+
+                prev_text = segment
+                chunk_index += 1
+
+        if bytes_written == 0:
+            if partial_path.exists():
+                partial_path.unlink(missing_ok=True)
+            _update_audio_job(audio_id, "error", bytes_ready=0)
+            return
+
+        partial_path.rename(final_path)
+        _update_audio_job(audio_id, "ready", bytes_ready=bytes_written)
+        _elevenlabs_breaker.record_success()
+        logger.info(
+            "Pipelined audio ready: %s (%d bytes, %d chunks, %.2fs)",
+            audio_id, bytes_written, chunk_index, time.monotonic() - t_start,
+        )
+        # Only cache voice answers after MP3 is verified on disk (prevents cache poisoning)
+        if on_ready_holder and callable(on_ready_holder.get("fn")):
+            try:
+                on_ready_holder["fn"]()
+            except Exception as cb_err:
+                logger.warning("Pipelined audio cache callback failed: %s", cb_err)
+        _prune_audio_cache_if_needed()
+
+    except _PipelinedAbort as e:
+        logger.info("Pipelined audio aborted cleanly for %s: %s", audio_id, e)
+        if partial_path.exists():
+            partial_path.unlink(missing_ok=True)
+        _update_audio_job(audio_id, "error", bytes_ready=bytes_written)
+    except queue.Empty:
+        logger.warning("Pipelined audio timed out waiting for LLM chunks (%s)", audio_id)
+        if partial_path.exists():
+            partial_path.unlink(missing_ok=True)
+        _update_audio_job(audio_id, "error", bytes_ready=bytes_written)
+    except FileNotFoundError as e:
+        logger.warning("Voice not configured: %s", e)
+        if partial_path.exists():
+            partial_path.unlink(missing_ok=True)
+        _update_audio_job(audio_id, "error", bytes_ready=bytes_written)
+    except Exception as e:
+        logger.error("Pipelined audio failed for %s: %s", audio_id, e, exc_info=True)
+        if partial_path.exists():
+            partial_path.unlink(missing_ok=True)
+        _elevenlabs_breaker.record_failure()
+        _update_audio_job(audio_id, "error", bytes_ready=bytes_written)
+
+
+class _PipelinedAbort(Exception):
+    """Internal signal for clean cancellation of pipelined TTS without tripping breaker."""
+    pass
+
+
 # ── Auth Endpoints ───────────────────────────────────────────────────────────
 
 @app.post("/api/auth/google", response_model=AuthResponse)
 async def auth_google(req: GoogleAuthRequest):
     """Verify Google ID token, create/update user, return JWT + user info."""
-    google_info = verify_google_token(req.id_token)
+    google_info = await asyncio.to_thread(verify_google_token, req.id_token)
 
     user_id = upsert_user(
         google_id=google_info["sub"],
@@ -506,7 +848,7 @@ async def query_scriptures(
     1. Check quota
     2. Check semantic cache
     3. FAISS search for scripture passages
-    4. Claude Sonnet 4.5 generates answer
+    4. Claude generates answer
     5. ElevenLabs voice synthesis in background
     6. Decrement quota + save to history
     """
@@ -515,14 +857,14 @@ async def query_scriptures(
     # ── FAQ check (pre-rendered, no quota consumed, no FAISS needed) ─────
     faq_key = req.question.strip().lower()
     faq_entry = _faq_data.get(faq_key)
-    if faq_entry:
+    if faq_entry and (not req.include_voice or _has_live_audio(faq_entry.get("audio_id"))):
         logger.info("FAQ HIT for user=%s question='%s...'", user_id[:8], req.question[:40])
         passages = [PassageResult(**p) for p in faq_entry["passages"]]
         return QueryResponse(
             question=req.question,
             passages=passages,
             ai_answer=faq_entry["answer_text"],
-            audio_id=None,
+            audio_id=faq_entry.get("audio_id") if req.include_voice else None,
             search_method="faq",
             cached=True,
         )
@@ -550,7 +892,7 @@ async def query_scriptures(
 
     # ── Exact-match history cache (zero-cost DB lookup) ──────────────────
     cached_answer = find_cached_answer(user_id, req.question)
-    if cached_answer:
+    if cached_answer and (not req.include_voice or _has_live_audio(cached_answer.get("audio_id"))):
         logger.info("Exact-match cache HIT for user=%s question='%s...'", user_id[:8], req.question[:40])
         refund_quota(user_id, mode)
         try:
@@ -569,9 +911,11 @@ async def query_scriptures(
     # Try semantic cache first (if embedding search available)
     if _answer_cache and _search_with_embedding_func:
         try:
-            raw_results, embedding = _search_with_embedding_func(req.question, top_k=req.top_k)
+            raw_results, embedding = await asyncio.to_thread(
+                _search_with_embedding_func, req.question, req.top_k
+            )
             cached = _answer_cache.lookup(embedding, mode)
-            if cached:
+            if cached and (not req.include_voice or _has_live_audio(cached.get("audio_id"))):
                 logger.info("Cache HIT for query: '%s...'", req.question[:40])
                 passages = [
                     PassageResult(
@@ -603,9 +947,10 @@ async def query_scriptures(
     # Standard FAISS search (if not already done via search_with_embedding)
     if raw_results is None:
         try:
-            raw_results = list(_search_func(req.question, top_k=req.top_k))
+            raw_results = await asyncio.to_thread(lambda: list(_search_func(req.question, top_k=req.top_k)))
         except Exception as e:
             logger.error("Search failed: %s", e, exc_info=True)
+            refund_quota(user_id, mode)
             raise HTTPException(status_code=500, detail=f"Search failed: {e}")
 
     passages = [
@@ -639,19 +984,16 @@ async def query_scriptures(
         try:
             from generate_answer import generate_answer
             answer_mode = "concise" if req.include_voice else "full"
-            ai_answer = generate_answer(req.question, relevant_results, mode=answer_mode)
+            ai_answer = await asyncio.to_thread(
+                generate_answer, req.question, relevant_results, answer_mode
+            )
         except Exception as e:
             logger.error("Answer generation failed: %s", e, exc_info=True)
             refund_quota(user_id, mode)  # AI failed — refund the upfront decrement
             raise HTTPException(status_code=500, detail=f"Answer generation failed: {e}")
 
-    # Voice synthesis (background)
-    if req.include_voice and ai_answer:
-        audio_id = str(uuid.uuid4())
-        _store_audio_job(audio_id, "pending")
-        _voice_executor.submit(generate_audio_background, audio_id, ai_answer)
-
-    # Save history (quota already decremented atomically at top)
+    # Save history + cache (for voice mode, only populate semantic cache after MP3 is verified ready)
+    passages_json = ""
     if ai_answer:
         passages_json = json_module.dumps([
             {"scripture": r.get("scripture", ""), "text": r.get("text", ""),
@@ -659,10 +1001,22 @@ async def query_scriptures(
              "chunk_id": str(r.get("chunk_id", ""))}
             for r in relevant_results
         ])
+
+    # Voice synthesis (background)
+    if req.include_voice and ai_answer and not _elevenlabs_breaker.is_open():
+        audio_id = str(uuid.uuid4())
+        _store_audio_job(audio_id, "pending")
+        on_ready_cache = None
+        if _answer_cache and embedding is not None:
+            _emb, _q, _ans, _aid, _m, _pj = embedding, req.question, ai_answer, audio_id, mode, passages_json
+            on_ready_cache = lambda: _answer_cache.store(_emb, _q, _ans, _aid, _m, _pj)
+        _voice_executor.submit(generate_audio_background, audio_id, ai_answer, on_ready_cache)
+
+    if ai_answer:
         save_question(user_id, req.question, ai_answer, mode, audio_id, passages_json)
 
-        # Store in semantic cache
-        if _answer_cache and embedding is not None:
+        # Store text answers in semantic cache immediately; voice answers store in on_ready_cache
+        if not req.include_voice and _answer_cache and embedding is not None:
             try:
                 _answer_cache.store(embedding, req.question, ai_answer, audio_id, mode, passages_json)
             except Exception as e:
@@ -677,6 +1031,30 @@ async def query_scriptures(
     )
 
 
+async def _replay_text_sse(text: str):
+    """Stream cached/FAQ text over SSE while strictly preserving paragraph and line structure."""
+    paragraphs = text.split("\n\n")
+    for pi, para in enumerate(paragraphs):
+        if para.strip():
+            # Preserve single newlines inside verse/blockquote/list blocks
+            if "\n" in para and (
+                para.lstrip().startswith((">", "-", "*", "•", "1.", "#"))
+                or "\n>" in para
+                or "\n*" in para
+            ):
+                yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': para})}\n\n"
+                await asyncio.sleep(0.015)
+            else:
+                sentences = re.split(r'(?<=[.!?])[ \t]+', para)
+                for si, sentence in enumerate(sentences):
+                    if sentence.strip():
+                        suffix = " " if si < len(sentences) - 1 else ""
+                        yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': sentence + suffix})}\n\n"
+                        await asyncio.sleep(0.012)
+        if pi < len(paragraphs) - 1:
+            yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': chr(10) + chr(10)})}\n\n"
+
+
 @app.get("/api/query/stream")
 async def query_stream(
     request: Request,
@@ -687,32 +1065,24 @@ async def query_stream(
 ):
     """
     Streaming endpoint with auth + quota + semantic cache.
-    Streams AI answer word-by-word via SSE.
+    Streams AI answer word-by-word via SSE and pipelines TTS during generation.
     """
     question = question.strip()
     mode = "voice" if include_voice else "text"
 
     # ── FAQ check (pre-rendered, no quota consumed, no FAISS needed) ─────
+    # Skip text-only FAQ hits when user explicitly asked for Voice mode (unless FAQ has live audio)
     faq_key = question.strip().lower()
     faq_entry = _faq_data.get(faq_key)
-    if faq_entry:
+    if faq_entry and (not include_voice or _has_live_audio(faq_entry.get("audio_id"))):
         logger.info("FAQ HIT for user=%s question='%s...'", user_id[:8], question[:40])
 
         async def faq_stream():
             yield f"data: {json_module.dumps({'type': 'passages', 'data': faq_entry['passages']})}\n\n"
-            # Stream paragraph-by-paragraph to preserve \n\n structure
-            paragraphs = faq_entry["answer_text"].split("\n\n")
-            for pi, para in enumerate(paragraphs):
-                if para.strip():
-                    # Stream each paragraph as sentence chunks
-                    sentences = re.split(r'(?<=[.!?])\s+', para)
-                    for sentence in sentences:
-                        if sentence.strip():
-                            yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': sentence + ' '})}\n\n"
-                            await asyncio.sleep(0.02)
-                    # Add paragraph break after each paragraph (except last)
-                    if pi < len(paragraphs) - 1:
-                        yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': chr(10) + chr(10)})}\n\n"
+            if include_voice and faq_entry.get("audio_id"):
+                yield f"data: {json_module.dumps({'type': 'audio_id', 'data': faq_entry['audio_id']})}\n\n"
+            async for sse_chunk in _replay_text_sse(faq_entry["answer_text"]):
+                yield sse_chunk
             yield f"data: {json_module.dumps({'type': 'done', 'cached': True})}\n\n"
 
         return StreamingResponse(
@@ -744,13 +1114,11 @@ async def query_stream(
 
     # ── Step 0: Exact-match history cache (zero-cost DB lookup) ──────────
     cached_answer = find_cached_answer(user_id, question)
-    if cached_answer:
+    if cached_answer and (not include_voice or _has_live_audio(cached_answer.get("audio_id"))):
         logger.info("Exact-match cache HIT for user=%s question='%s...'", user_id[:8], question[:40])
-        # Refund the quota we just decremented — this is a free replay
         refund_quota(user_id, mode)
 
         async def cached_stream():
-            # Emit passages from cached answer
             passages_json = cached_answer.get("passages_json") or "[]"
             try:
                 passages = json_module.loads(passages_json)
@@ -758,22 +1126,11 @@ async def query_stream(
                 passages = []
             yield f"data: {json_module.dumps({'type': 'passages', 'data': passages})}\n\n"
 
-            # Emit cached answer paragraph-by-paragraph to preserve formatting
-            cached_text = cached_answer.get("answer_text", "")
-            paragraphs = cached_text.split("\n\n")
-            for pi, para in enumerate(paragraphs):
-                if para.strip():
-                    sentences = re.split(r'(?<=[.!?])\s+', para)
-                    for sentence in sentences:
-                        if sentence.strip():
-                            yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': sentence + ' '})}\n\n"
-                            await asyncio.sleep(0.02)
-                    if pi < len(paragraphs) - 1:
-                        yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': chr(10) + chr(10)})}\n\n"
-
-            # Emit audio_id if available and voice was requested
             if include_voice and cached_answer.get("audio_id"):
                 yield f"data: {json_module.dumps({'type': 'audio_id', 'data': cached_answer['audio_id']})}\n\n"
+
+            async for sse_chunk in _replay_text_sse(cached_answer.get("answer_text", "")):
+                yield sse_chunk
 
             yield f"data: {json_module.dumps({'type': 'done', 'cached': True})}\n\n"
 
@@ -786,155 +1143,190 @@ async def query_stream(
     async def event_stream():
         nonlocal question, mode
 
-        # Helper: check if client disconnected to avoid wasting API credits
+        quota_settled = False
+        full_answer: List[str] = []
+        tts_queue: Optional[queue.Queue] = None
+        abort_event = threading.Event()
+        tts_signaled = False
+
         async def _client_gone() -> bool:
             return await request.is_disconnected()
 
-        # Step 1: FAISS search (with embedding for cache)
-        raw_results = None
-        embedding = None
+        try:
+            # Step 1: FAISS search (with embedding for cache)
+            raw_results = None
+            embedding = None
 
-        if _search_with_embedding_func:
-            try:
-                raw_results, embedding = await asyncio.to_thread(_search_with_embedding_func, question, top_k)
-            except Exception as e:
-                logger.warning("Embedding search failed: %s", e)
-
-        if raw_results is None:
-            try:
-                raw_results = await asyncio.to_thread(lambda: list(_search_func(question, top_k=top_k)))
-            except Exception as e:
-                logger.error("Search failed in stream: %s", e)
-                yield f"data: {json_module.dumps({'type': 'error', 'message': 'Search failed'})}\n\n"
-                return
-
-        passages = [
-            {
-                "scripture": r.get("scripture", ""),
-                "text": r.get("text", ""),
-                "similarity": r.get("similarity", 0.0),
-                "chunk_id": str(r.get("chunk_id", "")),
-            }
-            for r in raw_results
-        ]
-        yield f"data: {json_module.dumps({'type': 'passages', 'data': passages})}\n\n"
-
-        # Relevance floor — skip answer if no passage meets MIN_RELEVANCE_SCORE
-        relevant_results = [r for r in raw_results if r.get("similarity", 0) >= MIN_RELEVANCE_SCORE]
-        if not relevant_results:
-            refund_quota(user_id, mode)  # No answer generated — refund upfront decrement
-            yield f"data: {json_module.dumps({'type': 'no_match', 'message': 'I could not find a direct teaching on this topic. Try rephrasing with specific scripture terms.'})}\n\n"
-            yield f"data: {json_module.dumps({'type': 'done'})}\n\n"
-            return
-
-        # Step 2: Check semantic cache
-        if _answer_cache and embedding is not None:
-            cached = _answer_cache.lookup(embedding, mode)
-            if cached:
-                logger.info("Stream cache HIT for: '%s...'", question[:40])
-                # Emit cached answer as sentence chunks with small delays (preserves UX)
-                cached_text = cached["answer_text"]
-                import re as re_mod
-                sentences = re_mod.split(r'(?<=[.!?])\s+', cached_text)
-                for sentence in sentences:
-                    if sentence.strip():
-                        yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': sentence + ' '})}\n\n"
-                        await asyncio.sleep(0.02)
-
-                # Voice: return existing audio_id if available
-                if include_voice and cached.get("audio_id"):
-                    yield f"data: {json_module.dumps({'type': 'audio_id', 'data': cached['audio_id']})}\n\n"
-
-                # Save history (quota already decremented atomically at top)
-                save_question(user_id, question, cached_text, mode,
-                              cached.get("audio_id"), cached.get("passages_json", "[]"))
-
-                yield f"data: {json_module.dumps({'type': 'done', 'cached': True})}\n\n"
-                return
-
-        # Step 3: Stream fresh AI answer
-        # Check if client disconnected before burning Claude credits
-        if await _client_gone():
-            refund_quota(user_id, mode)
-            logger.info("Client disconnected before answer generation — refunded quota")
-            return
-
-        full_answer: List[str] = []
-        answer_mode = "concise" if include_voice else "full"
-
-        if relevant_results:
-            try:
-                from generate_answer import generate_answer_streaming
-                # Run sync generator in thread to avoid blocking the event loop
-                # (Claude's time-to-first-token can be 10-30s with full system prompt)
-                import queue
-                chunk_queue: queue.Queue = queue.Queue()
-                _sentinel = object()
-
-                def _run_sync_gen():
-                    try:
-                        for chunk in generate_answer_streaming(question, relevant_results, mode=answer_mode):
-                            chunk_queue.put(chunk)
-                    except Exception as exc:
-                        chunk_queue.put(exc)
-                    finally:
-                        chunk_queue.put(_sentinel)
-
-                gen_thread = threading.Thread(target=_run_sync_gen, daemon=True)
-                gen_thread.start()
-
-                while True:
-                    # Non-blocking poll so the event loop stays free
-                    try:
-                        item = chunk_queue.get_nowait()
-                    except queue.Empty:
-                        await asyncio.sleep(0.05)
-                        continue
-                    if item is _sentinel:
-                        break
-                    if isinstance(item, Exception):
-                        raise item
-                    full_answer.append(item)
-                    yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': item})}\n\n"
-            except Exception as e:
-                logger.error("Streaming generation failed: %s", e)
-                if not full_answer:
-                    refund_quota(user_id, mode)  # No answer generated — refund
-                yield f"data: {json_module.dumps({'type': 'error', 'message': 'Answer generation failed'})}\n\n"
-
-        # Step 4: Voice synthesis (background, with circuit breaker)
-        audio_id = None
-        if include_voice and full_answer:
-            answer_text = "".join(full_answer)
-            audio_id = str(uuid.uuid4())
-
-            if _elevenlabs_breaker.is_open():
-                _store_audio_job(audio_id, "unavailable")
-                yield f"data: {json_module.dumps({'type': 'audio_status', 'data': 'unavailable'})}\n\n"
-            else:
-                _store_audio_job(audio_id, "pending")
-                _voice_executor.submit(generate_audio_background, audio_id, answer_text)
-                yield f"data: {json_module.dumps({'type': 'audio_id', 'data': audio_id})}\n\n"
-
-        # Step 5: Save to history + cache (quota already decremented atomically at top)
-        if full_answer:
-            answer_text = "".join(full_answer)
-            passages_json = json_module.dumps([
-                {"scripture": r.get("scripture", ""), "text": r.get("text", ""),
-                 "similarity": round(r.get("similarity", 0.0), 4),
-                 "chunk_id": str(r.get("chunk_id", ""))}
-                for r in raw_results
-            ])
-            save_question(user_id, question, answer_text, mode, audio_id, passages_json)
-
-            # Store in semantic cache
-            if _answer_cache and embedding is not None:
+            if _search_with_embedding_func:
                 try:
-                    _answer_cache.store(embedding, question, answer_text, audio_id, mode, passages_json)
+                    raw_results, embedding = await asyncio.to_thread(_search_with_embedding_func, question, top_k)
                 except Exception as e:
-                    logger.warning("Failed to store in cache: %s", e)
+                    logger.warning("Embedding search failed: %s", e)
 
-        yield f"data: {json_module.dumps({'type': 'done'})}\n\n"
+            if raw_results is None:
+                try:
+                    raw_results = await asyncio.to_thread(lambda: list(_search_func(question, top_k=top_k)))
+                except Exception as e:
+                    logger.error("Search failed in stream: %s", e)
+                    yield f"data: {json_module.dumps({'type': 'error', 'message': 'Search failed'})}\n\n"
+                    return
+
+            passages = [
+                {
+                    "scripture": r.get("scripture", ""),
+                    "text": r.get("text", ""),
+                    "similarity": r.get("similarity", 0.0),
+                    "chunk_id": str(r.get("chunk_id", "")),
+                }
+                for r in raw_results
+            ]
+            yield f"data: {json_module.dumps({'type': 'passages', 'data': passages})}\n\n"
+
+            # Relevance floor — skip answer if no passage meets MIN_RELEVANCE_SCORE
+            relevant_results = [r for r in raw_results if r.get("similarity", 0) >= MIN_RELEVANCE_SCORE]
+            if not relevant_results:
+                yield f"data: {json_module.dumps({'type': 'no_match', 'message': 'I could not find a direct teaching on this topic. Try rephrasing with specific scripture terms.'})}\n\n"
+                yield f"data: {json_module.dumps({'type': 'done'})}\n\n"
+                return
+
+            # Step 2: Check semantic cache (verify live audio for voice mode!)
+            if _answer_cache and embedding is not None:
+                cached = _answer_cache.lookup(embedding, mode)
+                if cached and (not include_voice or _has_live_audio(cached.get("audio_id"))):
+                    logger.info("Stream cache HIT for: '%s...'", question[:40])
+                    cached_text = cached["answer_text"]
+                    quota_settled = True
+
+                    if include_voice and cached.get("audio_id"):
+                        yield f"data: {json_module.dumps({'type': 'audio_id', 'data': cached['audio_id']})}\n\n"
+
+                    async for sse_chunk in _replay_text_sse(cached_text):
+                        yield sse_chunk
+
+                    save_question(user_id, question, cached_text, mode,
+                                  cached.get("audio_id"), cached.get("passages_json", "[]"))
+
+                    yield f"data: {json_module.dumps({'type': 'done', 'cached': True})}\n\n"
+                    return
+
+            # Step 3: Stream fresh AI answer + sentence-pipelined TTS in parallel
+            if await _client_gone():
+                logger.info("Client disconnected before answer generation — will refund quota")
+                return
+
+            answer_mode = "concise" if include_voice else "full"
+            audio_id: Optional[str] = None
+            chunker: Optional[_SentenceChunker] = None
+            on_ready_holder: dict = {}
+
+            # Start pipelined TTS worker BEFORE Claude finishes so chunk 1 plays within ~3-5s
+            if include_voice:
+                if _elevenlabs_breaker.is_open():
+                    # Do NOT assign dead audio_id or poison voice cache; refund voice quota
+                    yield f"data: {json_module.dumps({'type': 'audio_status', 'data': 'unavailable'})}\n\n"
+                else:
+                    audio_id = str(uuid.uuid4())
+                    _store_audio_job(audio_id, "pending")
+                    tts_queue = queue.Queue()
+                    chunker = _SentenceChunker()
+                    _voice_executor.submit(
+                        generate_audio_pipelined,
+                        audio_id,
+                        tts_queue,
+                        abort_event,
+                        on_ready_holder,
+                    )
+                    yield f"data: {json_module.dumps({'type': 'audio_id', 'data': audio_id})}\n\n"
+
+            if relevant_results:
+                try:
+                    from generate_answer import generate_answer_streaming_async
+                    disconnected = False
+                    async for item in generate_answer_streaming_async(
+                        question, relevant_results, mode=answer_mode
+                    ):
+                        if await _client_gone():
+                            disconnected = True
+                            logger.info("Client disconnected mid-stream — stopping Claude generation")
+                            break
+                        full_answer.append(item)
+                        if chunker is not None and tts_queue is not None:
+                            for seg in chunker.feed(item):
+                                tts_queue.put(seg)
+                        yield f"data: {json_module.dumps({'type': 'answer_chunk', 'data': item})}\n\n"
+
+                    if disconnected:
+                        abort_event.set()
+                        if tts_queue is not None:
+                            tts_queue.put(_TTS_ABORT_SENTINEL)
+                            tts_signaled = True
+                        if full_answer:
+                            quota_settled = True
+                        return
+
+                    # Save history & wire deferred voice cache callback BEFORE flushing final TTS sentinel
+                    if full_answer:
+                        quota_settled = True
+                        answer_text = "".join(full_answer)
+                        passages_json = json_module.dumps([
+                            {"scripture": r.get("scripture", ""), "text": r.get("text", ""),
+                             "similarity": round(r.get("similarity", 0.0), 4),
+                             "chunk_id": str(r.get("chunk_id", ""))}
+                            for r in raw_results
+                        ])
+                        save_question(user_id, question, answer_text, mode, audio_id, passages_json)
+
+                        if _answer_cache and embedding is not None:
+                            if include_voice and audio_id is not None:
+                                # Populate semantic cache ONLY once MP3 finishes cleanly
+                                _emb, _q, _ans, _aid, _m, _pj = (
+                                    embedding, question, answer_text, audio_id, mode, passages_json
+                                )
+                                on_ready_holder["fn"] = lambda: _answer_cache.store(
+                                    _emb, _q, _ans, _aid, _m, _pj
+                                )
+                            elif not include_voice:
+                                try:
+                                    _answer_cache.store(
+                                        embedding, question, answer_text, None, mode, passages_json
+                                    )
+                                except Exception as e:
+                                    logger.warning("Failed to store in cache: %s", e)
+
+                    # Flush remaining sentence tail & signal clean EOF to TTS worker
+                    if chunker is not None and tts_queue is not None:
+                        tail = chunker.flush()
+                        if tail:
+                            tts_queue.put(tail)
+                        if not full_answer:
+                            abort_event.set()
+                            tts_queue.put(_TTS_ABORT_SENTINEL)
+                        else:
+                            tts_queue.put(None)
+                        tts_signaled = True
+
+                except Exception as e:
+                    logger.error("Streaming generation failed: %s", e)
+                    abort_event.set()
+                    if tts_queue is not None and not tts_signaled:
+                        tts_queue.put(_TTS_ABORT_SENTINEL)
+                        tts_signaled = True
+                    if full_answer:
+                        quota_settled = True
+                    yield f"data: {json_module.dumps({'type': 'error', 'message': 'Answer generation failed'})}\n\n"
+
+            yield f"data: {json_module.dumps({'type': 'done'})}\n\n"
+
+        finally:
+            # Handles CancelledError / GeneratorExit / early returns safely:
+            # 1. Never leak TTS worker threads on client drop
+            if tts_queue is not None and not tts_signaled:
+                abort_event.set()
+                tts_queue.put(_TTS_ABORT_SENTINEL)
+            # 2. Refund quota if no answer was produced (or voice breaker was open)
+            if not quota_settled:
+                refund_quota(user_id, mode)
+                logger.info("Refunded %s quota for unsettled stream (user=%s)", mode, user_id[:8])
 
     return StreamingResponse(
         event_stream(),
@@ -949,76 +1341,100 @@ async def query_stream(
 
 # ── Audio Endpoints ──────────────────────────────────────────────────────────
 
-STREAM_POLL_TIMEOUT_S = 300  # Max time to poll for streaming audio (5 minutes)
+STREAM_POLL_TIMEOUT_S = 300  # Max time to stream partial audio (5 minutes)
 
 async def _stream_partial_audio(audio_id: str):
-    """Async generator that yields bytes from a .partial.mp3 as it grows, stopping when done."""
+    """Push-notified async generator that streams MP3 bytes with ~0ms lag as ElevenLabs produces them."""
     partial_path = AUDIO_CACHE_DIR / f"{audio_id}.partial.mp3"
+    final_path = AUDIO_CACHE_DIR / f"{audio_id}.mp3"
     bytes_sent = 0
     started = time.monotonic()
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    registered = _register_audio_waiter(audio_id, loop, event)
 
-    while True:
-        if time.monotonic() - started > STREAM_POLL_TIMEOUT_S:
-            logger.warning("Stream poll timeout for audio %s after %ds", audio_id, STREAM_POLL_TIMEOUT_S)
-            return
-        job = _get_audio_job(audio_id)
-        if job is None:
-            return
-        status = job["status"]
+    try:
+        while True:
+            if time.monotonic() - started > STREAM_POLL_TIMEOUT_S:
+                logger.warning("Stream timeout for audio %s after %ds", audio_id, STREAM_POLL_TIMEOUT_S)
+                return
 
-        # If the file was renamed to .mp3 (status=ready), send any remaining bytes from final file
-        if status == "ready":
-            final_path = AUDIO_CACHE_DIR / f"{audio_id}.mp3"
-            if final_path.exists():
-                with open(final_path, "rb") as f:
-                    f.seek(bytes_sent)
-                    remaining = f.read()
-                    if remaining:
-                        yield remaining
-            return
+            event.clear()
+            status, mem_chunk = _read_audio_buffer_slice(audio_id, bytes_sent)
 
-        if status == "error":
-            return
+            if mem_chunk:
+                bytes_sent += len(mem_chunk)
+                yield mem_chunk
+                continue
 
-        # Read new bytes from partial file
-        if partial_path.exists():
-            try:
-                with open(partial_path, "rb") as f:
-                    f.seek(bytes_sent)
-                    new_data = f.read()
-                    if new_data:
-                        bytes_sent += len(new_data)
-                        yield new_data
-                        continue  # Check immediately for more data
-            except OSError:
-                pass  # File may have been renamed/deleted between exists() and open()
-        else:
-            # Fallback: partial may have been renamed to final between loops
-            final_path = AUDIO_CACHE_DIR / f"{audio_id}.mp3"
-            if final_path.exists():
+            if status == "ready":
+                # Drain any remaining bytes from final file (buffer is cleared on ready)
+                if final_path.exists():
+                    try:
+                        with open(final_path, "rb") as f:
+                            f.seek(bytes_sent)
+                            remaining = f.read()
+                            if remaining:
+                                yield remaining
+                    except OSError:
+                        pass
+                return
+
+            if status in ("error", "unavailable", "missing"):
+                # Disk fallback if job vanished after restart
+                if status == "missing" and final_path.exists():
+                    try:
+                        with open(final_path, "rb") as f:
+                            f.seek(bytes_sent)
+                            remaining = f.read()
+                            if remaining:
+                                yield remaining
+                    except OSError:
+                        pass
+                return
+
+            # Fallback disk read if buffer wasn't populated (e.g. post-restart partial file)
+            if not registered and partial_path.exists():
                 try:
-                    with open(final_path, "rb") as f:
+                    with open(partial_path, "rb") as f:
                         f.seek(bytes_sent)
-                        remaining = f.read()
-                        if remaining:
-                            yield remaining
-                    return
+                        disk_data = f.read()
+                        if disk_data:
+                            bytes_sent += len(disk_data)
+                            yield disk_data
+                            continue
                 except OSError:
                     pass
 
-        # No new data yet — poll again after a short sleep
-        await asyncio.sleep(0.5)
+            # Wait for push signal from TTS worker (wakes immediately on next chunk)
+            try:
+                await asyncio.wait_for(event.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        if registered:
+            _unregister_audio_waiter(audio_id, loop, event)
 
 
 @app.get("/api/audio/{audio_id}")
 async def get_audio(audio_id: str):
-    """Serve a generated audio file. Streams partial audio during synthesis."""
+    """Serve a generated audio file. Streams partial audio immediately during synthesis."""
     if not re.fullmatch(r"[a-zA-Z0-9\-]{1,64}", audio_id):
         raise HTTPException(status_code=400, detail="Invalid audio ID format")
 
     job = _get_audio_job(audio_id)
 
+    # Disk fallback if container restarted and registry was cleared
     if job is None:
+        audio_path = AUDIO_CACHE_DIR / f"{audio_id}.mp3"
+        if audio_path.exists():
+            _store_audio_job(audio_id, "ready")
+            return FileResponse(
+                audio_path,
+                media_type="audio/mpeg",
+                filename=f"prabhupada_{audio_id}.mp3",
+                headers={"Cache-Control": "public, max-age=86400, immutable"},
+            )
         raise HTTPException(status_code=404, detail="Audio ID not found")
 
     status = job["status"]
@@ -1042,6 +1458,7 @@ async def get_audio(audio_id: str):
         return StreamingResponse(
             _stream_partial_audio(audio_id),
             media_type="audio/mpeg",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
     # status == "ready"
@@ -1054,6 +1471,7 @@ async def get_audio(audio_id: str):
         audio_path,
         media_type="audio/mpeg",
         filename=f"prabhupada_{audio_id}.mp3",
+        headers={"Cache-Control": "public, max-age=86400, immutable"},
     )
 
 

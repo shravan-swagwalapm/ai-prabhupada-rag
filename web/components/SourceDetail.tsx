@@ -18,14 +18,14 @@ export default function SourceDetail({ passage, onClose }: SourceDetailProps) {
 
   return (
     <div
-      className="w-full mt-4 rounded-xl overflow-hidden"
+      className="w-full mt-4 rounded-2xl overflow-hidden"
       style={{
         border: "1px solid var(--glass-border)",
         background: "var(--card)",
-        animation: "fadeInUp 0.3s ease-out",
+        boxShadow: "var(--shadow-strong)",
       }}
     >
-      <div className="max-h-[450px] overflow-y-auto" style={{ scrollbarWidth: "thin", scrollbarColor: "rgba(201,168,76,0.2) transparent" }}>
+      <div className="max-h-[460px] overflow-y-auto" style={{ scrollbarWidth: "thin" }}>
         {/* Sticky header */}
         <div
           className="flex items-center justify-between px-5 py-4 sticky top-0 z-10"
@@ -37,7 +37,7 @@ export default function SourceDetail({ passage, onClose }: SourceDetailProps) {
           <div className="flex items-center gap-3 min-w-0">
             <span className="text-lg shrink-0">{icon}</span>
             <div className="min-w-0">
-              <p className="text-sm font-serif font-semibold truncate" style={{ color: "var(--text-primary)" }}>
+              <p className="text-[1rem] font-serif font-bold truncate" style={{ color: "var(--text-primary)" }}>
                 {fullName.split(",")[0]}
               </p>
               {fullName.includes(",") && (
@@ -49,10 +49,8 @@ export default function SourceDetail({ passage, onClose }: SourceDetailProps) {
           </div>
           <button
             onClick={onClose}
-            className="w-11 h-11 min-w-[44px] flex items-center justify-center rounded-lg transition-colors"
-            style={{ border: "1px solid var(--glass-border)", color: "var(--text-muted)" }}
-            onMouseEnter={(e) => { e.currentTarget.style.borderColor = "var(--glass-border-hover)"; e.currentTarget.style.color = "var(--text-secondary)"; }}
-            onMouseLeave={(e) => { e.currentTarget.style.borderColor = "var(--glass-border)"; e.currentTarget.style.color = "var(--text-muted)"; }}
+            className="w-11 h-11 min-w-[44px] flex items-center justify-center rounded-xl transition-colors"
+            style={{ border: "1px solid var(--glass-border)", color: "var(--text-secondary)" }}
             aria-label="Close source detail"
           >
             ✕
@@ -60,24 +58,24 @@ export default function SourceDetail({ passage, onClose }: SourceDetailProps) {
         </div>
 
         {/* Relevance bar */}
-        <div className="flex items-center gap-2 px-5 py-2">
-          <div className="w-16 h-1 rounded-full overflow-hidden" style={{ background: "rgba(201,168,76,0.1)" }}>
+        <div className="flex items-center gap-2.5 px-5 py-2.5">
+          <div className="w-20 h-1.5 rounded-full overflow-hidden" style={{ background: "rgba(201,168,76,0.16)" }}>
             <div
               className="h-full rounded-full"
               style={{
                 width: `${Math.min(100, matchPct)}%`,
-                background: `linear-gradient(to right, var(--vermillion), ${relevanceColor})`,
+                background: `linear-gradient(to right, var(--gold), ${relevanceColor})`,
               }}
             />
           </div>
           <span className="text-sm font-sans font-semibold" style={{ color: relevanceColor }}>
-            {matchPct.toFixed(0)}%
+            {matchPct.toFixed(0)}% match
           </span>
         </div>
 
-        {/* Full passage text — no truncation */}
+        {/* Full passage text — rem scaling for FontSizeToggle */}
         <div className="px-5 pb-6">
-          <p className="font-serif" style={{ fontSize: 16, lineHeight: "1.75", color: "var(--text-body)" }}>
+          <p className="font-serif text-[1.03rem] leading-[1.8] whitespace-pre-line" style={{ color: "var(--text-body)" }}>
             {passage.text}
           </p>
         </div>

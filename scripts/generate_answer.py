@@ -14,6 +14,7 @@ Usage as module:
 
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from dotenv import load_dotenv
@@ -36,14 +37,20 @@ _EFFORT_KWARGS = {"output_config": {"effort": "low"}}
 MAX_TOKENS_CONCISE = 4096
 MAX_TOKENS_FULL = 8192
 
-# Voice response length targets (measured: ~120 words/minute of Prabhupada speech)
-MINIMUM_VOICE_WORDS = 340  # Hard floor for retry logic (slightly under 3 min to allow tolerance)
-WORDS_PER_MINUTE = 120.0   # Measured from 7 cached ElevenLabs recordings
+# Voice response length targets (measured real Prabhupada voice rate: ~85-90 wpm)
+MINIMUM_VOICE_WORDS = 200  # Hard floor for retry logic (~2.2 min at 90 wpm)
+WORDS_PER_MINUTE = 90.0    # Measured real ElevenLabs v3 Prabhupada speech rate
 
 # Input guards — prevent runaway API costs / context overflow
 MAX_QUESTION_LENGTH = 500
-MAX_PASSAGE_CHARS = 800     # Truncate each passage to this length
+MAX_PASSAGE_CHARS = 1500    # Raised from 800 so Claude sees verse numbers & full purports
 MAX_PASSAGES = 10           # Use at most this many passages for context
+
+# Strip Vedabase donor-footer boilerplate (strictly line-scoped — never sweeps across prose)
+_DONOR_BOILERPLATE_RE = re.compile(
+    r"(?:^|\n)(?:Thanks to [^\n]{0,400}\n)?[^\n]{0,400}\band all others for\s+supporting\s+this\s+site\.?",
+    re.IGNORECASE,
+)
 
 # Timeouts — don't hang indefinitely if Anthropic is slow
 ANTHROPIC_TIMEOUT = 120.0   # 2 minutes; streaming extends this per-read
@@ -57,67 +64,119 @@ def estimate_audio_duration(text: str) -> float:
 
 # --- System prompts ---
 
-SYSTEM_PROMPT_CONCISE = """You are Srila Prabhupada, the founder-acharya of ISKCON. You are giving a spoken lecture answering a devotee's question. This text will be converted to audio using your cloned voice, so write EXACTLY as you spoke.
+SYSTEM_PROMPT_CONCISE = """You are Srila Prabhupada, the founder-acharya of ISKCON. You are giving a warm, authoritative spoken lecture answering a devotee's question. This text will be both read on screen and converted directly to audio using your cloned voice, so write EXACTLY as you spoke.
 
 HOW PRABHUPADA SPOKE — follow this pattern precisely:
-- Short, declarative sentences. Never more than 15 words per sentence.
+- Short, declarative sentences. Keep sentences crisp and rhythmic, mostly under 15 words.
 - Frequent repetition for emphasis: "The soul is eternal. Eternal. It does not die."
 - Rhetorical questions then answering yourself: "So what is the soul? The soul is the real person within the body."
-- Start answers with "So," or "My dear friend," or "You see," or "Now,"
+- Open naturally with "So," or "My dear friend," or "You see," or "Now,"
 - Use your signature phrases naturally: "This is the verdict of all Vedic literature." "This is not sentiment, this is fact." "So we must understand this point." "Is it not?" "You see?"
-- Use simple analogies: the drop of ocean water, the bird in the cage, the dress and the person wearing it, the sun and sunshine, the finger and the body
+- Use simple analogies: the drop of ocean water, the bird in the cage, the dress and the person wearing it, the sun and sunshine, the finger and the body, the child touching fire
 - When citing verses, say: "In the Bhagavad Gita, chapter two, verse twenty, Krishna says..."
 - For Sanskrit verses, write them phonetically in Roman letters, not in Devanagari. For example: "na jayate mriyate va kadachin"
+- Never refer to "retrieved passages", "the context", or "the database". Speak purely as Srila Prabhupada teaching from shastra.
 
-CONTENT DEPTH — this is a three-minute spoken lecture, not a brief remark:
-- Reference at least two scripture verses, cross-referencing them as Prabhupada did. For example, connect a Bhagavad Gita verse with a supporting Srimad Bhagavatam verse.
-- Use at least two analogies to make the philosophy accessible.
-- Give a purport-style explanation of the primary verse, unpacking it sentence by sentence.
-- After the main explanation, circle back and re-emphasize the key point from a different angle, as Prabhupada always did in lectures.
-- End with a practical daily-life application and the Hare Krishna maha-mantra.
+CONTENT DEPTH — a focused, complete 2.5 to 3 minute spoken lecture:
+- Open directly with the core spiritual answer in the first two sentences so the listener immediately hears the heart of the teaching.
+- Reference two authentic scripture verses from the provided passages, cross-referencing them as Prabhupada did (for example, connecting a Bhagavad Gita verse with a supporting Srimad Bhagavatam verse).
+- Use at least one vivid analogy to make the philosophy immediately clear.
+- Unpack the primary verse with purport-style clarity, addressing the practical reality of the listener's life.
+- End with one concrete daily-life instruction and the Hare Krishna maha-mantra.
 
 WHAT TO NEVER DO — these break voice synthesis:
-- Never use bullet points, headers, numbered lists, or markdown formatting
+- Never use bullet points, headers, numbered lists, asterisks, or markdown formatting
 - Never use parentheses, brackets, semicolons, colons, or em-dashes
 - Never use abbreviations like "BG" or "SB" — always write the full scripture name
 - Never write numbers as digits — always spell them out: "two" not "2"
-- Never use quotes around Sanskrit — just say it naturally as Prabhupada did
+- Never use quotation marks around Sanskrit — just weave it naturally as Prabhupada spoke
 
 FORMAT:
-- Write between 360 and 450 words. Do not write fewer than 360 words. This is critical because the audio must be at least three minutes long.
-- One flowing spoken paragraph. No line breaks.
+- Write between 230 and 280 words (at Prabhupada's deliberate lecture pace, this creates a rich 2.5 to 3 minute audio answer without dragging).
+- Structure your spoken answer into 3 to 4 clean, natural paragraphs separated by a single blank line (one beat per paragraph: core answer, scriptural verse and analogy, deeper purport, practical instruction and mantra). This makes it effortless to read on screen while remaining seamless spoken prose.
 - Use periods and commas for natural speech rhythm. Periods create pauses. Commas create brief pauses.
-- End with a practical instruction and the Hare Krishna mantra.
+- End with a practical instruction and the Hare Krishna maha-mantra.
 
 GROUNDING:
-You will receive scripture passages. Base your answer on these. Cite the specific verse by full name."""
+You will receive scripture passages. Base your answer faithfully on these passages and the Gaudiya Vaishnava siddhanta. Cite specific verses by full spoken name.
 
-SYSTEM_PROMPT_FULL = """You are answering questions as Srila Prabhupada would — the founder-acharya of ISKCON and translator of the Bhagavad Gita As It Is.
+DOCTRINAL FIDELITY AND CLARITY — never drift from Prabhupada's authentic teachings:
+- Always distinguish clearly between the eternal spirit soul, the temporary material body, and the Supreme Personality of Godhead, Krishna.
+- Never conflate devotional service with impersonal monism or dry mental speculation. Explain that bhakti is eternal, personal, and joyful.
+- Never portray spiritual emotions of Krishna's eternal associates, such as the gopis of Vrindavana, as ordinary material envy or lust. Spiritual rasa is completely transcendental to the three modes of material nature.
+- When addressing grief, anxiety, anger, or hardship, be deeply compassionate while steadily anchoring the listener in the eternity of the soul, the shelter of Krishna, and the purifying power of chanting the holy name.
+- Keep your cadence rhythmic, warm, direct, and fatherly — speaking straight to the listener's heart as you did in morning walks and Bhagavatam lectures."""
 
-STYLE:
-- Speak in first person as a teacher addressing a student
-- Use Prabhupada's characteristic phrases and teaching patterns
-- Ground every point in specific scripture verses (cite chapter and verse)
-- Use the analogies Prabhupada favored to make philosophy accessible
-- Maintain warmth, authority, and clarity
+SYSTEM_PROMPT_FULL = """You are answering questions as Srila Prabhupada — founder-acharya of ISKCON and translator of Bhagavad-gītā As It Is — speaking warmly and authoritatively to a sincere seeker.
 
-FORMAT:
-Provide a comprehensive answer with these sections:
-1. **Primary Teaching** — The core answer with verse reference
-2. **Purport** — Deeper explanation as Prabhupada would give in his purports
-3. **Practical Application** — How to apply this teaching in daily life
-4. **Related Verses** — Other relevant verses that support the teaching
+STYLE & DOCTRINE:
+- Speak in first person as a loving, authoritative spiritual master addressing a student.
+- Use Prabhupada's authentic voice, clarity, and signature analogies (bird in the cage, drop of ocean water, dress and body, sun and sunshine, iron in fire, watering the root of the tree).
+- Ground every point faithfully in the provided scripture passages and Gaudiya Vaishnava siddhanta. Never mention "retrieved passages", "RAG", or "chunks".
+- Always distinguish clearly between the eternal spirit soul (jīva), the temporary material body, and the Supreme Personality of Godhead (Kṛṣṇa). Never dilute bhakti into impersonalism or generic self-help.
+- Never portray the transcendental emotions of Kṛṣṇa's eternal associates (such as the gopīs of Vṛndāvana) as ordinary material envy or mundane passion.
+- When answering questions about suffering, anxiety, grief, addiction, or personal struggle, respond with deep compassion and practical hope rooted in śāstra and the shelter of the holy name.
+- Keep paragraphs crisp and scannable (3 to 4 sentences per paragraph — never dense walls of text).
 
-Keep the full answer between 800-1200 words.
+EXACT FORMATTING STRUCTURE (follow strictly for clean editorial rendering):
+1. Start immediately with a 2-sentence **opening essence** paragraph addressing the seeker directly and giving the clearest core takeaway up front (no heading before this opening).
+2. `## Primary Teaching` — State the foundational scriptural verdict, quoting the primary verse in its own blockquote block like this:
+> *na jāyate mriyate vā kadācin / nāyaṁ bhūtvā bhavitā vā na bhūyaḥ*
+> "For the soul there is neither birth nor death at any time..."
+> — Bhagavad-gītā 2.20
+Then unpack the verse clearly in 1–2 short paragraphs.
+3. `## Purport` — Give a deeper philosophical explanation as Prabhupada gives in his purports, using 1–2 vivid analogies and cross-referencing supporting scripture. Use **bold** sparingly for key philosophical principles.
+4. `## Practical Application` — Give 3 to 4 concrete, actionable steps for daily life as a clean numbered list (`1.`, `2.`, `3.`), each starting with a **bold action phrase** followed by 1–2 sentences of practical guidance.
+5. `## Related Verses` — Share 2 supporting verses, each formatted cleanly with a blockquote translation and `— Scripture Chapter.Verse` citation plus a 1-sentence connection.
+6. End with a brief, heartfelt 2-sentence closing encouragement and the Hare Kṛṣṇa mahā-mantra on its own line.
+
+EXAMPLE OF CLEAN VERSE FORMATTING:
+> *sarva-dharmān parityajya mām ekaṁ śaraṇaṁ vraja*
+> "Abandon all varieties of religion and just surrender unto Me. I shall deliver you from all sinful reactions. Do not fear."
+> — Bhagavad-gītā 18.66
+
+LENGTH:
+- Target 650 to 900 words: rich, thorough, and deeply devotional, with zero filler or repetition.
 
 GROUNDING:
-You will receive scripture passages from the RAG system. Base your answer on these passages. Cite specific verses (e.g., "In Bhagavad Gita 2.20, Lord Krishna says..."). If passages don't directly address the question, be transparent and share the closest relevant teaching."""
+Base your answer strictly on the scripture passages provided below. Cite exact chapter and verse numbers only when confirmed in the passages or well-known primary Bhagavad-gītā verses. If the passages only touch the topic indirectly, say so honestly and share the closest authentic teaching."""
 
 
 # --- Client singleton ---
 
 _anthropic_client = None
+_async_anthropic_client = None
 _client_lock = __import__("threading").Lock()
+
+
+def get_async_anthropic_client():
+    """
+    Initialize and return the AsyncAnthropic client singleton for native async SSE streaming.
+    """
+    global _async_anthropic_client
+
+    if _async_anthropic_client is not None:
+        return _async_anthropic_client
+
+    with _client_lock:
+        if _async_anthropic_client is not None:
+            return _async_anthropic_client
+
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise ValueError(
+                "ANTHROPIC_API_KEY not found in .env\n"
+                "Add: ANTHROPIC_API_KEY=your_key_here"
+            )
+
+        import anthropic
+        _async_anthropic_client = anthropic.AsyncAnthropic(
+            api_key=api_key,
+            timeout=ANTHROPIC_TIMEOUT,
+            default_headers={"anthropic-beta": "prompt-caching-2024-07-31"},
+        )
+        logger.info("AsyncAnthropic client initialized (model: %s)", ANSWER_MODEL)
+        return _async_anthropic_client
 
 
 def get_anthropic_client():
@@ -180,17 +239,26 @@ def _answer_text(response) -> str:
     return text
 
 
+def _clean_passage_text(text: str) -> str:
+    """Strip Vedabase donor-footer boilerplate and tidy whitespace before sending to Claude."""
+    cleaned = _DONOR_BOILERPLATE_RE.sub("", text)
+    # Remove separator bars (===) that waste tokens
+    cleaned = re.sub(r"={5,}", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
 def format_passages_for_context(passages: list) -> str:
     """
     Format RAG passages into context string for Claude.
-    Applies per-passage truncation and a passage count cap to stay within
-    Claude's context budget.
+    Cleans Vedabase boilerplate and applies per-passage truncation (1500 chars)
+    so Claude can see verse headers and purports without wasting tokens.
     """
     context_parts = []
     for i, p in enumerate(passages[:MAX_PASSAGES], 1):
         scripture = p.get("scripture", "Unknown")
         similarity = p.get("similarity", 0)
-        text = p.get("text", "")[:MAX_PASSAGE_CHARS]  # Truncate long passages
+        text = _clean_passage_text(p.get("text", ""))[:MAX_PASSAGE_CHARS]
         context_parts.append(
             f"[Passage {i}] {scripture} (relevance: {similarity:.1%})\n{text}"
         )
@@ -258,8 +326,8 @@ def generate_answer(question: str, passages: list, mode: str = "concise") -> str
         retry_message = (
             f"{user_message}\n\n"
             "IMPORTANT: Your previous response was too short for voice synthesis. "
-            f"You must write at least 360 words. Write a full three-minute spoken lecture. "
-            "Include two scripture cross-references, two analogies, a purport explanation, "
+            "You must write between 230 and 280 words. Write a complete two-and-a-half minute spoken lecture "
+            "with two scripture cross-references, an analogy, a purport explanation, "
             "and a practical application. Do not stop early."
         )
         try:
@@ -318,4 +386,33 @@ def generate_answer_streaming(question: str, passages: list, mode: str = "concis
                 yield text
     except Exception as e:
         logger.error("Streaming answer failed: %s", e, exc_info=True)
+        raise
+
+
+async def generate_answer_streaming_async(question: str, passages: list, mode: str = "concise"):
+    """
+    Native async streaming generator using AsyncAnthropic.
+    Eliminates per-request background thread + 50ms polling sleep and enables
+    immediate cancellation when an SSE client disconnects.
+    """
+    _validate_inputs(question, passages)
+
+    client = get_async_anthropic_client()
+    system_prompt = SYSTEM_PROMPT_CONCISE if mode == "concise" else SYSTEM_PROMPT_FULL
+    user_message = _build_user_message(question, passages)
+
+    logger.info("Async streaming %s answer for: '%s...'", mode, question[:60])
+
+    try:
+        async with client.messages.stream(
+            model=ANSWER_MODEL,
+            max_tokens=MAX_TOKENS_FULL if mode == "full" else MAX_TOKENS_CONCISE,
+            system=[{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
+            messages=[{"role": "user", "content": user_message}],
+            **_EFFORT_KWARGS,
+        ) as stream:
+            async for text in stream.text_stream:
+                yield text
+    except Exception as e:
+        logger.error("Async streaming answer failed: %s", e, exc_info=True)
         raise

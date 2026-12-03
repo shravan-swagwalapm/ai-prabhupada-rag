@@ -42,6 +42,17 @@ EMBEDDING_MODEL = "voyage-3-large"
 VOYAGE_REQUEST_TIMEOUT = 30  # seconds — fail fast rather than hang
 VOYAGE_MAX_RETRIES = 3
 
+# Thread-local HTTP session for safe keep-alive connection pooling to Voyage AI
+_voyage_local = threading.local()
+
+
+def _get_voyage_session() -> requests.Session:
+    session = getattr(_voyage_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _voyage_local.session = session
+    return session
+
 # Query validation
 MAX_QUERY_LENGTH = 1000
 MAX_TOP_K = 50
@@ -276,7 +287,7 @@ def create_embedding(text: str) -> list:
     last_error: Exception = RuntimeError("No attempts made")
     for attempt in range(VOYAGE_MAX_RETRIES):
         try:
-            response = requests.post(
+            response = _get_voyage_session().post(
                 VOYAGE_API_URL,
                 headers=headers,
                 json=payload,

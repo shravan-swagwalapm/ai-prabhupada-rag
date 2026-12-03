@@ -14,10 +14,6 @@ import LotusWatermark from "@/components/LotusWatermark";
 import WarmSkeleton from "@/components/WarmSkeleton";
 import { queryStream, type Passage } from "@/lib/api";
 
-// Must match api/database.py DEFAULT_TEXT_QUOTA / DEFAULT_VOICE_QUOTA
-const DEFAULT_TEXT_QUOTA = 5;
-const DEFAULT_VOICE_QUOTA = 2;
-
 export default function Home() {
   const { user, isAuthenticated, isLoading: authLoading, refreshUser, logout } = useAuth();
   const router = useRouter();
@@ -31,6 +27,7 @@ export default function Home() {
   const [passages, setPassages] = useState<Passage[]>([]);
   const [answer, setAnswer] = useState("");
   const [audioId, setAudioId] = useState<string | null>(null);
+  const [audioUnavailable, setAudioUnavailable] = useState(false);
   const [currentQuestion, setCurrentQuestion] = useState("");
 
   // Subscribe gate state
@@ -38,8 +35,20 @@ export default function Home() {
   const [quotaWallType, setQuotaWallType] = useState<"text" | "voice">("text");
 
   const cleanupStreamRef = useRef<(() => void) | null>(null);
-  /** Pre-created Audio element from user gesture — preserves mobile auto-play context. */
   const gestureAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Batch SSE answer chunks per animation frame to cut mobile React re-renders ~70%
+  const pendingChunkRef = useRef<string>("");
+  const chunkRafRef = useRef<number>(0);
+
+  const flushPendingChunks = useCallback(() => {
+    chunkRafRef.current = 0;
+    const buffered = pendingChunkRef.current;
+    if (buffered) {
+      pendingChunkRef.current = "";
+      setAnswer((prev) => prev + buffered);
+    }
+  }, []);
 
   // Auth guard
   useEffect(() => {
@@ -48,15 +57,47 @@ export default function Home() {
     }
   }, [isAuthenticated, authLoading, router]);
 
+  // Clean up rAF + active stream on unmount
+  useEffect(() => {
+    return () => {
+      if (chunkRafRef.current) cancelAnimationFrame(chunkRafRef.current);
+      if (cleanupStreamRef.current) cleanupStreamRef.current();
+    };
+  }, []);
+
+  const resetView = useCallback(() => {
+    if (cleanupStreamRef.current) {
+      cleanupStreamRef.current();
+      cleanupStreamRef.current = null;
+    }
+    if (chunkRafRef.current) {
+      cancelAnimationFrame(chunkRafRef.current);
+      chunkRafRef.current = 0;
+    }
+    pendingChunkRef.current = "";
+    setIsLoading(false);
+    setIsSearching(false);
+    setIsStreaming(false);
+    setAnswer("");
+    setPassages([]);
+    setAudioId(null);
+    setAudioUnavailable(false);
+    setStreamError(null);
+    setCurrentQuestion("");
+  }, []);
+
   const handleSubmit = useCallback(
     (question: string) => {
-      // Cancel any in-flight stream
       if (cleanupStreamRef.current) {
         cleanupStreamRef.current();
         cleanupStreamRef.current = null;
       }
+      if (chunkRafRef.current) {
+        cancelAnimationFrame(chunkRafRef.current);
+        chunkRafRef.current = 0;
+      }
+      pendingChunkRef.current = "";
 
-      // Reset state
       setIsLoading(true);
       setIsSearching(true);
       setIsStreaming(false);
@@ -64,16 +105,33 @@ export default function Home() {
       setPassages([]);
       setAnswer("");
       setAudioId(null);
+      setAudioUnavailable(false);
       setCurrentQuestion(question);
 
-      // Clean up previous gesture Audio before creating a new one
       if (gestureAudioRef.current) {
+        gestureAudioRef.current.onended = null;
+        gestureAudioRef.current.onerror = null;
+        gestureAudioRef.current.onstalled = null;
+        gestureAudioRef.current.onloadedmetadata = null;
+        gestureAudioRef.current.ondurationchange = null;
         gestureAudioRef.current.pause();
         gestureAudioRef.current.src = "";
       }
-      // Create silent Audio element during user gesture to preserve mobile auto-play context.
-      // Browsers allow audio.play() later if the Audio was created in a user-initiated event handler.
-      gestureAudioRef.current = voiceEnabled ? new Audio() : null;
+      // Unlock HTMLAudioElement synchronously inside user click gesture for iOS Safari autoplay
+      if (voiceEnabled) {
+        const silentAudio = new Audio(
+          "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA"
+        );
+        silentAudio.play().then(() => {
+          silentAudio.pause();
+          silentAudio.currentTime = 0;
+        }).catch(() => {
+          // Non-fatal; AudioPlayer falls back to manual play button
+        });
+        gestureAudioRef.current = silentAudio;
+      } else {
+        gestureAudioRef.current = null;
+      }
 
       const cleanup = queryStream(
         question,
@@ -84,19 +142,33 @@ export default function Home() {
             setIsStreaming(true);
           },
           onAnswerChunk: (chunk) => {
-            setAnswer((prev) => prev + chunk);
+            pendingChunkRef.current += chunk;
+            if (!chunkRafRef.current) {
+              chunkRafRef.current = requestAnimationFrame(flushPendingChunks);
+            }
           },
           onAudioId: (id) => {
+            setAudioUnavailable(false);
             setAudioId(id);
           },
+          onAudioStatus: (status) => {
+            if (status === "unavailable") {
+              setAudioUnavailable(true);
+            }
+          },
           onDone: () => {
+            if (chunkRafRef.current) {
+              cancelAnimationFrame(chunkRafRef.current);
+              chunkRafRef.current = 0;
+            }
+            flushPendingChunks();
             setIsLoading(false);
             setIsStreaming(false);
             cleanupStreamRef.current = null;
-            // Refresh user to get updated quota counts
             refreshUser();
           },
           onError: (err) => {
+            flushPendingChunks();
             setStreamError(err);
             setIsLoading(false);
             setIsSearching(false);
@@ -122,10 +194,9 @@ export default function Home() {
 
       cleanupStreamRef.current = cleanup;
     },
-    [voiceEnabled, refreshUser]
+    [voiceEnabled, refreshUser, flushPendingChunks]
   );
 
-  // Show loading spinner while checking auth
   if (authLoading) {
     return (
       <main
@@ -140,241 +211,273 @@ export default function Home() {
     );
   }
 
-  // Check if quota is fully exhausted for disabling input
-  const textExhausted = (user?.text_quota ?? 0) <= 0;
-  const voiceExhausted = (user?.voice_quota ?? 0) <= 0;
+  const textQuota = user?.text_quota ?? 0;
+  const voiceQuota = user?.voice_quota ?? 0;
+  const textExhausted = textQuota <= 0;
+  const voiceExhausted = voiceQuota <= 0;
   const currentModeExhausted = voiceEnabled ? voiceExhausted : textExhausted;
+  const hasActiveResult = !!answer || isStreaming || isSearching;
 
   return (
-    <main
-      className="relative z-10 min-h-screen flex flex-col items-center px-4 py-8 sm:py-12"
-      style={{ background: "var(--sanctum)" }}
-    >
-      {/* Frosted glass header */}
+    <div className="relative z-10 min-h-screen flex flex-col">
+      {/* Full-bleed sticky frosted glass header (zero mobile side/top gap) */}
       <header
-        className="sticky top-0 z-50 w-full mb-8 sm:mb-12"
+        className="sticky top-0 z-50 w-full"
         style={{
-          background: "rgba(250,246,239,0.85)",
-          borderBottom: "1px solid var(--glass-border-hover)",
+          background: "rgba(250,246,239,0.88)",
+          borderBottom: "1px solid var(--glass-border)",
           backdropFilter: "blur(20px)",
           WebkitBackdropFilter: "blur(20px)",
         }}
       >
-        <div className="max-w-3xl mx-auto flex items-center justify-between px-5 py-3">
-        {/* Logo / brand */}
-        <div className="flex items-center gap-2.5">
-          <picture>
-            <source srcSet="/prabhupada-walking.webp" type="image/webp" />
-            <img
-              src="/prabhupada-walking.png"
-              alt="Prabhupada AI"
-              className="shrink-0"
-              width={24}
-              height={38}
-              style={{ height: 38, width: "auto", objectFit: "contain" }}
-            />
-          </picture>
-          <span
-            className="text-lg font-bold font-serif"
-            style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}
-          >
-            Prabhupada AI
-          </span>
-        </div>
-
-        {/* Right side: font size + history + avatar */}
-        <div className="flex items-center gap-2">
-          <FontSizeToggle />
-          <a
-            href="/history/"
-            className="flex items-center justify-center transition-all"
-            style={{
-              background: "rgba(255,255,255,0.65)",
-              border: "1px solid var(--glass-border-hover)",
-              borderRadius: 10,
-              minHeight: 44,
-              minWidth: 44,
-              color: "var(--text-secondary)",
-            }}
-            aria-label="History"
-            title="Your questions"
-          >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5}
-                d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-            </svg>
-          </a>
+        <div className="max-w-3xl mx-auto flex items-center justify-between px-4 sm:px-6 py-2.5">
           <button
-            onClick={logout}
-            className="rounded-full cursor-pointer transition-opacity hover:opacity-80"
-            style={{ minHeight: 44, minWidth: 44, display: "flex", alignItems: "center", justifyContent: "center" }}
-            aria-label="Sign out"
-            title="Sign out"
+            type="button"
+            onClick={resetView}
+            className="flex items-center gap-2.5 text-left"
+            aria-label="Prabhupada AI home"
           >
-            {user?.photo_url ? (
+            <picture>
+              <source srcSet="/prabhupada-walking.webp" type="image/webp" />
               <img
-                src={user.photo_url}
-                alt={user.name}
-                className="w-9 h-9 rounded-full shadow-sm"
-                style={{ border: "2px solid var(--glass-border-hover)" }}
+                src="/prabhupada-walking.png"
+                alt="Prabhupada AI"
+                className="shrink-0"
+                width={24}
+                height={38}
+                style={{ height: 36, width: "auto", objectFit: "contain" }}
               />
-            ) : (
-              <div
-                className="w-9 h-9 rounded-full flex items-center justify-center"
-                style={{
-                  background: "linear-gradient(135deg, var(--krishna-blue), var(--krishna-blue-light))",
-                  border: "2px solid var(--glass-border-hover)",
-                }}
-              >
-                <span className="text-sm font-sans font-semibold" style={{ color: "var(--sanctum)" }}>
-                  {user?.name?.charAt(0)?.toUpperCase() || "?"}
-                </span>
-              </div>
-            )}
+            </picture>
+            <span
+              className="text-lg sm:text-xl font-bold font-serif"
+              style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}
+            >
+              Prabhupada AI
+            </span>
           </button>
-        </div>
+
+          <div className="flex items-center gap-2">
+            <FontSizeToggle />
+            <a
+              href="/history/"
+              className="flex items-center justify-center transition-all"
+              style={{
+                background: "rgba(255,255,255,0.75)",
+                border: "1px solid var(--glass-border)",
+                borderRadius: 10,
+                minHeight: 44,
+                minWidth: 44,
+                color: "var(--text-secondary)",
+              }}
+              aria-label="History"
+              title="Your past questions"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={1.6}
+                  d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                />
+              </svg>
+            </a>
+            <button
+              onClick={logout}
+              className="rounded-full cursor-pointer transition-opacity hover:opacity-80 flex items-center justify-center"
+              style={{ minHeight: 44, minWidth: 44 }}
+              aria-label="Sign out"
+              title="Sign out"
+            >
+              {user?.photo_url ? (
+                <img
+                  src={user.photo_url}
+                  alt={user.name}
+                  className="w-9 h-9 rounded-full shadow-sm"
+                  style={{ border: "2px solid var(--glass-border-hover)" }}
+                />
+              ) : (
+                <div
+                  className="w-9 h-9 rounded-full flex items-center justify-center"
+                  style={{
+                    background: "linear-gradient(135deg, var(--krishna-blue), var(--krishna-blue-light))",
+                    border: "2px solid var(--glass-border-hover)",
+                  }}
+                >
+                  <span className="text-sm font-sans font-semibold" style={{ color: "var(--sanctum)" }}>
+                    {user?.name?.charAt(0)?.toUpperCase() || "?"}
+                  </span>
+                </div>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
-      {/* Greeting */}
-      <div className="relative text-center mb-10">
-        {/* Arati glow */}
-        <div
-          className="absolute inset-0 pointer-events-none"
-          style={{
-            background: "radial-gradient(ellipse 60% 40% at 50% 50%, rgba(201,168,76,0.08) 0%, transparent 70%)",
-          }}
-        />
-        <LotusWatermark />
-        <h1
-          className="relative text-3xl sm:text-4xl font-serif font-bold leading-tight"
-          style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}
-        >
-          Hare Krsna{user?.name ? `, ${user.name.split(" ")[0].charAt(0).toUpperCase()}${user.name.split(" ")[0].slice(1)}` : ""}.
-        </h1>
-        <p
-          className="relative mt-3 text-lg font-sans max-w-md mx-auto"
-          style={{ color: "var(--text-secondary)", fontWeight: 450, lineHeight: 1.75 }}
-        >
-          What would you like to ask Srila Prabhupada?
-        </p>
-      </div>
-
-      {/* Search input + voice toggle (between input and FAQ cards) */}
-      <QuestionInput
-        onSubmit={handleSubmit}
-        isLoading={isLoading}
-        disabled={currentModeExhausted}
-        voiceQuotaExhausted={voiceExhausted}
-        hideExamples={!!answer || isStreaming || isSearching}
-      >
-        <VoiceModeToggle
-          voiceEnabled={voiceEnabled}
-          onToggle={(v) => {
-            setVoiceEnabled(v);
-            // Reset view for next question — previous answer is already in history
-            setAnswer("");
-            setPassages([]);
-            setAudioId(null);
-            setStreamError(null);
-            setCurrentQuestion("");
-          }}
-          disabled={isStreaming}
-          textQuota={user?.text_quota ?? 0}
-          voiceQuota={user?.voice_quota ?? 0}
-          voiceQuotaExhausted={voiceExhausted}
-        />
-      </QuestionInput>
-
-      {/* Error banner */}
-      {streamError && (
-        <div
-          className="w-full max-w-3xl mx-auto mt-4 px-4 py-3 rounded-lg text-sm font-sans flex items-center justify-between gap-3"
-          style={{
-            background: "rgba(194,77,44,0.1)",
-            border: "1px solid rgba(194,77,44,0.3)",
-            color: "var(--text-body)",
-          }}
-        >
-          <span>{streamError}</span>
-          <button
-            onClick={() => setStreamError(null)}
-            className="shrink-0 w-6 h-6 flex items-center justify-center rounded-full transition-colors"
-            style={{ color: "var(--text-muted)" }}
-            aria-label="Dismiss error"
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
-      {/* Searching skeleton */}
-      {isSearching && (
-        <div className="w-full max-w-3xl mx-auto mt-8">
-          <div className="flex items-center gap-3 mb-4">
-            <div className="relative w-4 h-4">
-              <span
-                className="absolute inset-0 rounded-full animate-ping"
-                style={{ background: "rgba(26,58,107,0.2)" }}
-              />
-              <span
-                className="relative block w-4 h-4 rounded-full"
-                style={{ background: "rgba(26,58,107,0.4)" }}
-              />
-            </div>
-            <span className="text-sm font-sans" style={{ color: "var(--text-secondary)" }}>
-              Searching 14 sacred texts...
-            </span>
+      <main className="flex-1 flex flex-col items-center px-4 sm:px-6 pt-6 sm:pt-10 pb-8 w-full">
+        {/* Greeting — compact when answer is active so reading stays above fold on mobile */}
+        {!hasActiveResult && (
+          <div className="relative text-center mb-7 sm:mb-9 w-full max-w-2xl">
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{
+                background:
+                  "radial-gradient(ellipse 65% 45% at 50% 50%, rgba(201,168,76,0.12) 0%, transparent 72%)",
+              }}
+            />
+            <LotusWatermark />
+            <h1
+              className="relative text-3xl sm:text-4xl font-serif font-bold leading-tight"
+              style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}
+            >
+              Hare Kṛṣṇa
+              {user?.name
+                ? `, ${user.name.split(" ")[0].charAt(0).toUpperCase()}${user.name.split(" ")[0].slice(1)}`
+                : ""}
+              .
+            </h1>
+            <p
+              className="relative mt-2.5 text-[1.05rem] sm:text-lg font-serif max-w-md mx-auto"
+              style={{ color: "var(--text-secondary)", lineHeight: 1.65 }}
+            >
+              What would you like to ask Srila Prabhupada?
+            </p>
           </div>
-          <WarmSkeleton />
-        </div>
-      )}
+        )}
 
-      {/* Audio player — above answer, only when voice mode produced audio */}
-      {voiceEnabled && <AudioPlayer audioId={audioId} gestureAudio={gestureAudioRef.current} />}
-
-      {/* Results with tabs */}
-      <AnswerTabs
-        passages={passages}
-        answer={answer}
-        isStreaming={isStreaming}
-        isSearching={isSearching}
-        question={currentQuestion}
-        voiceEnabled={voiceEnabled}
-      />
-
-      {/* ShareBar — only show when answer is complete */}
-      {answer && !isStreaming && (
-        <div
-          className="w-full max-w-3xl mx-auto mt-2 rounded-xl overflow-hidden"
-          style={{
-            backdropFilter: "blur(12px)",
-            WebkitBackdropFilter: "blur(12px)",
-          }}
+        {/* Search input + voice toggle */}
+        <QuestionInput
+          onSubmit={handleSubmit}
+          isLoading={isLoading}
+          disabled={currentModeExhausted}
+          hideExamples={hasActiveResult}
         >
-          <ShareBar answerText={answer} question={currentQuestion} />
-        </div>
-      )}
+          <VoiceModeToggle
+            voiceEnabled={voiceEnabled}
+            onToggle={(v) => {
+              setVoiceEnabled(v);
+              resetView();
+            }}
+            disabled={isLoading}
+            textQuota={textQuota}
+            voiceQuota={voiceQuota}
+            voiceQuotaExhausted={voiceExhausted}
+          />
+        </QuestionInput>
 
-      {/* Subscribe Gate Modal */}
-      {showQuotaWall && (
-        <SubscribeGate
-          quotaType={quotaWallType}
-          userEmail={user?.email ?? ""}
-          textUsed={DEFAULT_TEXT_QUOTA - (user?.text_quota ?? 0)}
-          voiceUsed={DEFAULT_VOICE_QUOTA - (user?.voice_quota ?? 0)}
-          onSubmit={() => setShowQuotaWall(false)}
-          onDismiss={() => setShowQuotaWall(false)}
+        {/* Error banner */}
+        {streamError && (
+          <div
+            className="w-full max-w-3xl mx-auto mt-4 px-4 py-3 rounded-xl text-sm font-sans flex items-center justify-between gap-3"
+            style={{
+              background: "rgba(184,68,34,0.09)",
+              border: "1px solid rgba(184,68,34,0.3)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <span>{streamError}</span>
+            <button
+              onClick={() => setStreamError(null)}
+              className="shrink-0 w-8 h-8 flex items-center justify-center rounded-full"
+              style={{ color: "var(--text-secondary)" }}
+              aria-label="Dismiss error"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {/* Searching skeleton */}
+        {isSearching && (
+          <div className="w-full max-w-3xl mx-auto mt-7">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="relative w-4 h-4">
+                <span
+                  className="absolute inset-0 rounded-full animate-ping"
+                  style={{ background: "rgba(26,58,107,0.22)" }}
+                />
+                <span
+                  className="relative block w-4 h-4 rounded-full"
+                  style={{ background: "rgba(26,58,107,0.5)" }}
+                />
+              </div>
+              <span className="text-sm font-sans font-medium" style={{ color: "var(--text-secondary)" }}>
+                Searching 14 sacred texts…
+              </span>
+            </div>
+            <WarmSkeleton />
+          </div>
+        )}
+
+        {/* Audio player — shows immediately in Voice mode once query starts */}
+        {voiceEnabled && (
+          <AudioPlayer
+            audioId={audioId}
+            gestureAudio={gestureAudioRef.current}
+            isPreparing={isSearching || isStreaming}
+            unavailable={audioUnavailable}
+          />
+        )}
+
+        {/* Results with tabs */}
+        <AnswerTabs
+          passages={passages}
+          answer={answer}
+          isStreaming={isStreaming}
+          isSearching={isSearching}
+          question={currentQuestion}
+          voiceEnabled={voiceEnabled}
         />
-      )}
 
-      {/* Footer */}
-      <footer
-        className="mt-auto pt-16 pb-6 text-center font-sans"
-        style={{ color: "var(--text-muted)", fontSize: "14px", letterSpacing: "0.04em" }}
-      >
-        Powered by FAISS + Claude + ElevenLabs
-      </footer>
-    </main>
+        {/* ShareBar + New Question action */}
+        {answer && !isStreaming && (
+          <div className="w-full max-w-3xl mx-auto mt-3 space-y-4">
+            <div
+              className="rounded-xl overflow-hidden"
+              style={{
+                border: "1px solid var(--glass-border)",
+                boxShadow: "var(--shadow-card)",
+              }}
+            >
+              <ShareBar answerText={answer} question={currentQuestion} />
+            </div>
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={resetView}
+                className="px-5 py-2.5 rounded-full font-sans text-sm font-semibold transition-colors"
+                style={{
+                  minHeight: 44,
+                  color: "var(--text-primary)",
+                  background: "rgba(255,255,255,0.75)",
+                  border: "1px solid var(--glass-border-hover)",
+                }}
+              >
+                Ask another question
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Subscribe Gate Modal */}
+        {showQuotaWall && (
+          <SubscribeGate
+            quotaType={quotaWallType}
+            userEmail={user?.email ?? ""}
+            textRemaining={textQuota}
+            voiceRemaining={voiceQuota}
+            onSubmit={() => setShowQuotaWall(false)}
+            onDismiss={() => setShowQuotaWall(false)}
+          />
+        )}
+
+        {/* Footer */}
+        <footer
+          className="mt-auto pt-14 pb-4 text-center font-sans"
+          style={{ color: "var(--text-muted)", fontSize: "0.875rem", letterSpacing: "0.03em" }}
+        >
+          Powered by FAISS + Claude + ElevenLabs
+        </footer>
+      </main>
+    </div>
   );
 }

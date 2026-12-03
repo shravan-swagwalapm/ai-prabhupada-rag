@@ -107,30 +107,29 @@ export function getScriptureIcon(code: string): string {
  */
 export function getRelevanceColor(pct: number): string {
   if (pct >= 70) return "var(--tulsi)";
-  if (pct >= 50) return "var(--gold)";
+  if (pct >= 50) return "var(--gold-dim)";
   return "var(--text-muted)";
 }
 
 /**
- * Get SVG-compatible color values for a scripture.
- * Unlike getScriptureColor() which returns Tailwind classes,
- * this returns raw rgba values for SVG fill/stroke attributes.
+ * Get SVG/badge color values for a scripture — high-contrast Devotional Light palette.
+ * Every text color meets WCAG AA (>= 5:1) against its warm light surface.
  */
 export function getScriptureSVGColor(code: string): { fill: string; stroke: string; text: string } {
   const colors: Record<string, { fill: string; stroke: string; text: string }> = {
-    bg: { fill: "rgba(251,191,36,0.06)", stroke: "rgba(251,191,36,0.25)", text: "rgba(251,191,36,0.9)" },
-    sb: { fill: "rgba(249,115,22,0.06)", stroke: "rgba(249,115,22,0.25)", text: "rgba(249,115,22,0.9)" },
-    cc: { fill: "rgba(244,63,94,0.06)", stroke: "rgba(244,63,94,0.25)", text: "rgba(244,63,94,0.9)" },
-    nod: { fill: "rgba(236,72,153,0.06)", stroke: "rgba(236,72,153,0.25)", text: "rgba(236,72,153,0.9)" },
-    noi: { fill: "rgba(217,70,239,0.06)", stroke: "rgba(217,70,239,0.25)", text: "rgba(217,70,239,0.9)" },
-    iso: { fill: "rgba(139,92,246,0.06)", stroke: "rgba(139,92,246,0.25)", text: "rgba(139,92,246,0.9)" },
-    kb: { fill: "rgba(52,211,153,0.06)", stroke: "rgba(52,211,153,0.25)", text: "rgba(52,211,153,0.9)" },
-    tlc: { fill: "rgba(251,146,60,0.06)", stroke: "rgba(251,146,60,0.25)", text: "rgba(251,146,60,0.9)" },
-    tlk: { fill: "rgba(163,230,53,0.06)", stroke: "rgba(163,230,53,0.25)", text: "rgba(163,230,53,0.9)" },
-    tqk: { fill: "rgba(45,212,191,0.06)", stroke: "rgba(45,212,191,0.25)", text: "rgba(45,212,191,0.9)" },
-    lob: { fill: "rgba(251,191,36,0.06)", stroke: "rgba(251,191,36,0.25)", text: "rgba(251,191,36,0.9)" },
-    pop: { fill: "rgba(168,162,158,0.06)", stroke: "rgba(168,162,158,0.25)", text: "rgba(168,162,158,0.9)" },
-    letters: { fill: "rgba(56,189,248,0.06)", stroke: "rgba(56,189,248,0.25)", text: "rgba(56,189,248,0.9)" },
+    bg:      { fill: "#FDF6E3", stroke: "#C9A84C", text: "#7A5B10" },
+    sb:      { fill: "#FDF0EC", stroke: "#D47A5B", text: "#9A381B" },
+    cc:      { fill: "#FBEFF2", stroke: "#C9758A", text: "#8A2440" },
+    nod:     { fill: "#F9EEF6", stroke: "#B878A8", text: "#7B2868" },
+    noi:     { fill: "#F4EFFA", stroke: "#9B7EC4", text: "#5B328A" },
+    iso:     { fill: "#EEF3FA", stroke: "#6D8EC2", text: "#1A3A6B" },
+    kb:      { fill: "#EDF6EB", stroke: "#6AA363", text: "#286022" },
+    tlc:     { fill: "#FEF3E7", stroke: "#D99252", text: "#8F470E" },
+    tlk:     { fill: "#F2F6E8", stroke: "#83A34E", text: "#435E18" },
+    tqk:     { fill: "#EAF5F3", stroke: "#5BA398", text: "#1D6057" },
+    lob:     { fill: "#FCF5DF", stroke: "#C8A444", text: "#74570D" },
+    pop:     { fill: "#F4F1EC", stroke: "#A89E8E", text: "#4F463B" },
+    letters: { fill: "#EDF4FA", stroke: "#6396C4", text: "#1A4D7A" },
   };
-  return colors[code.toLowerCase()] || { fill: "rgba(201,168,76,0.06)", stroke: "rgba(201,168,76,0.25)", text: "rgba(201,168,76,0.9)" };
+  return colors[code.toLowerCase()] || { fill: "#FDF6E3", stroke: "#C9A84C", text: "#7A5B10" };
 }

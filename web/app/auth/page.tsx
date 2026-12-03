@@ -95,15 +95,13 @@ export default function AuthPage() {
           }}
         />
 
-        {/* Walking Prabhupada — Gemini illustration */}
-        <div className="relative flex items-center justify-center mb-4 sm:mb-6">
+        {/* Walking Prabhupada — responsive sizing so CTA stays above fold on 375x667 mobile */}
+        <div className="relative flex items-center justify-center mb-3 sm:mb-6">
           {/* Golden aura behind the figure */}
           <div
-            className="absolute prabhupada-aura rounded-full"
+            className="absolute prabhupada-aura rounded-full w-44 h-44 sm:w-64 sm:h-64"
             style={{
-              width: 280,
-              height: 280,
-              background: "radial-gradient(circle, rgba(201,168,76,0.12) 0%, rgba(201,168,76,0.03) 50%, transparent 70%)",
+              background: "radial-gradient(circle, rgba(201,168,76,0.16) 0%, rgba(201,168,76,0.04) 55%, transparent 72%)",
             }}
           />
           <picture>
@@ -111,10 +109,9 @@ export default function AuthPage() {
             <img
               src="/prabhupada-walking.png"
               alt="Srila Prabhupada on his morning walk"
-              className="relative"
+              className="relative h-40 sm:h-60 w-auto object-contain"
               width={169}
               height={260}
-              style={{ height: 260, width: "auto" }}
             />
           </picture>
         </div>
@@ -187,7 +184,7 @@ export default function AuthPage() {
             </button>
           )}
 
-          <p className="text-sm" style={{ color: "var(--text-ghost)" }}>
+          <p className="text-sm font-medium" style={{ color: "var(--text-secondary)" }}>
             7 questions free · No credit card
           </p>
         </div>
@@ -197,7 +194,7 @@ export default function AuthPage() {
           className="absolute bottom-8 hidden sm:flex flex-col items-center gap-2"
           style={{ animation: "bounce-hint 2s ease-in-out infinite" }}
         >
-          <p className="text-sm tracking-wider" style={{ color: "var(--text-ghost)" }}>
+          <p className="text-sm tracking-wider" style={{ color: "var(--text-muted)" }}>
             Discover more
           </p>
           <svg

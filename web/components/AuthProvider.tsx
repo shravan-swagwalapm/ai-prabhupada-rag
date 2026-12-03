@@ -40,15 +40,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserInfo | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // On mount: check localStorage for existing session
+  // On mount: check localStorage for existing session, then silently refresh quota from server
   useEffect(() => {
     if (isLoggedIn()) {
       const stored = getUser();
       if (stored) {
         setUser(stored);
       }
+      // Refresh immediately so server-side quota resets reflect without logging out
+      refreshUser();
     }
     setIsLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const login = useCallback(async (idToken: string) => {

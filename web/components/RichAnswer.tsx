@@ -10,11 +10,6 @@ interface Props {
 
 // ─── Sanskrit Detection (Two-Tier) ───────────────────────────────
 
-/**
- * TIER 1 — Exclusive Sanskrit vocabulary.
- * These words ONLY appear in actual Sanskrit transliteration, never in
- * casual English sentences about spirituality.
- */
 const SANSKRIT_EXCLUSIVE = new Set([
   "shreyan", "svanushthitat", "nidhanam", "shreyah", "bhayavahah",
   "vigunah", "evadhikaras", "phaleshu", "kadachana", "phala",
@@ -25,13 +20,13 @@ const SANSKRIT_EXCLUSIVE = new Set([
   "sambandha", "abhidheya", "prayojana", "svarupa", "vapu", "karmany",
   "karmanah", "dharmo", "dharmat", "dharme", "tvam", "sarvam", "idam",
   "jagat", "aham", "sarva", "papa", "punya", "loka", "kala", "mrityu",
-  "janma", "bandha", "mukti", "dasa",
+  "janma", "bandha", "mukti", "dasa", "jayate", "mriyate", "kadacin",
+  "kadachin", "bhutva", "bhavita", "nityah", "sasvato", "purano",
+  "hanyate", "sarire", "dehino", "kaumaram", "yauvanam", "jara",
+  "mamaivamso", "sanatanah", "sarva-dharman", "parityajya", "ekam",
+  "saranam", "vraja", "man-mana", "mad-bhakto", "namaskuru",
 ]);
 
-/**
- * TIER 2 — Common proper nouns and terms used freely in English
- * spiritual writing. These are weak signals on their own.
- */
 const SANSKRIT_COMMON = new Set([
   "krishna", "rama", "vishnu", "narayana", "govinda", "madhava", "hare",
   "shiva", "durga", "lakshmi", "radha", "chaitanya", "nityananda",
@@ -41,18 +36,13 @@ const SANSKRIT_COMMON = new Set([
   "dharma", "karma", "yoga", "atma", "atman", "brahma", "brahman",
   "bhakti", "jnana", "guna", "gunas", "maya", "samsara", "moksha",
   "nirvana", "guru", "deva", "asura", "avatara", "lila", "prema",
-  "seva", "nama", "rupa", "rasa", "bhava",
+  "seva", "nama", "rupa", "rasa", "bhava", "jiva", "shastra", "sastra",
 ]);
 
-/** Combined set for inline highlighting */
 const ALL_SANSKRIT = new Set([...SANSKRIT_EXCLUSIVE, ...SANSKRIT_COMMON]);
 
-/**
- * Common English function words — their presence is a strong negative
- * signal against Sanskrit verse detection. Real transliteration never
- * contains "the", "is", "in", etc.
- */
 const ENGLISH_FUNCTION_WORDS = new Set([
+  "i", "am", "me", "us", "yes", "let",
   "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
   "in", "of", "to", "for", "with", "on", "at", "by", "from", "as",
   "this", "that", "these", "those", "it", "its", "he", "she", "they",
@@ -63,38 +53,35 @@ const ENGLISH_FUNCTION_WORDS = new Set([
   "just", "even", "now", "how", "what", "when", "where", "who", "which",
   "there", "here", "because", "through", "after", "before", "between",
   "all", "each", "every", "any", "some", "most", "other", "into",
-  "only", "over", "such", "like", "more", "than", "up", "out",
+  "only", "over", "such", "like", "more", "up", "out",
   "one", "two", "three", "four", "five", "gives", "says", "answer",
-  "chapter", "verse", "explains", "according", "means", "says",
+  "chapter", "verse", "explains", "according", "means", "lord", "soul",
+  "body", "life", "world", "student", "material", "spiritual",
 ]);
 
-/** Regex for common Sanskrit transliteration word endings */
 const SANSKRIT_ENDINGS = /(?:am|ah|ena|asya|anam|aya|anti|ati|eti|isu|esu|anah|atah|avah|itah)$/i;
+const DIACRITICAL_REGEX = /[āīūṛṝḷḹēōṃṁḥśṣṇṭḍñ]/;
 
-/** Regex for diacritical marks used in IAST transliteration */
-const DIACRITICAL_REGEX = /[āīūṛṝḷḹēōṃḥśṣṇṭḍñ]/;
+/** Match inline scripture references like "Bhagavad-gītā 2.20", "Bhagavad-gita (3.19)", "SB 1.2.6", "Bg. 18.61" */
+const INLINE_SCRIPTURE_REF_RE =
+  /((?:(?:Śrīmad|Srimad|Śrī|Sri)\s+)?(?:Bhagavad[- ]?g[īi]t[āa]|Bh[āa]gavatam|Caitanya[- ]?carit[āa]m[ṛr]ta|Chaitanya[- ]?charitamrita|[ĪI][śs]opani[ṣs]ad|BG|Bg\.|SB|ŚB|CC)\s*\(?\d+(?:\.\d+){1,2}(?:[-–]\d+)?\)?)/g;
 
-/**
- * Tokenize a line into lowercase cleaned words for analysis.
- */
 function tokenize(text: string): string[] {
-  return text.toLowerCase().replace(/[.,;:!?"'"'()[\]{}—–-]/g, "").split(/\s+/).filter(Boolean);
+  return text
+    .toLowerCase()
+    .replace(/[*_`.,;:!?"'"'\u201c\u201d\u2018\u2019()[\]{}—–/-]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
 }
 
-/**
- * Count exclusive-tier Sanskrit words in a token list.
- */
 function countExclusive(words: string[]): number {
   let count = 0;
   for (const w of words) {
-    if (SANSKRIT_EXCLUSIVE.has(w) || SANSKRIT_ENDINGS.test(w)) count++;
+    if (SANSKRIT_EXCLUSIVE.has(w) || (w.length >= 4 && SANSKRIT_ENDINGS.test(w))) count++;
   }
   return count;
 }
 
-/**
- * Count common-tier Sanskrit words in a token list.
- */
 function countCommon(words: string[]): number {
   let count = 0;
   for (const w of words) {
@@ -103,9 +90,6 @@ function countCommon(words: string[]): number {
   return count;
 }
 
-/**
- * Count English function words in a token list.
- */
 function countEnglish(words: string[]): number {
   let count = 0;
   for (const w of words) {
@@ -114,85 +98,90 @@ function countEnglish(words: string[]): number {
   return count;
 }
 
-/**
- * Count how many words are recognizable Sanskrit (either tier).
- * Used for inline highlighting.
- */
 function countSanskritWords(text: string): number {
   const words = tokenize(text);
   let count = 0;
   for (const w of words) {
-    if (ALL_SANSKRIT.has(w) || SANSKRIT_ENDINGS.test(w)) count++;
+    if (ALL_SANSKRIT.has(w) || (w.length >= 4 && SANSKRIT_ENDINGS.test(w)) || DIACRITICAL_REGEX.test(w)) count++;
   }
   return count;
 }
 
 /**
- * Detect if a line is a Sanskrit verse (transliteration).
- *
- * Two-tier approach:
- * - Diacriticals → always a verse
- * - Exclusive Sanskrit words are strong positive signals
- * - English function words are strong negative signals
- * - Common Sanskrit words (krishna, gita, etc.) are weak signals
+ * Strip leading/trailing italic asterisks from a standalone or multi-line verse line
+ * (handles both "*single line*" and multi-line "*first line\n...last line*").
+ */
+function stripOuterItalics(line: string): string {
+  let t = line.trim();
+  if (t.startsWith("*") && !t.startsWith("**")) {
+    t = t.slice(1);
+  }
+  if (t.endsWith("*") && !t.endsWith("**")) {
+    t = t.slice(0, -1);
+  }
+  return t.trim();
+}
+
+/**
+ * Detect if a standalone line is a Sanskrit verse transliteration.
+ * Checks English function-word ratio EVEN when IAST diacriticals appear,
+ * preventing English prose mentioning "Kṛṣṇa" or "Bhagavad-gītā" from becoming verse blocks.
  */
 function isSanskritVerse(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed || trimmed.length < 10) return false;
-
-  // Strong signal: IAST diacriticals present → always verse
-  if (DIACRITICAL_REGEX.test(trimmed)) return true;
+  const trimmed = stripOuterItalics(line);
+  if (!trimmed || trimmed.length < 10 || trimmed.length > 260) return false;
 
   const words = tokenize(trimmed);
   const wordCount = words.length;
   if (wordCount === 0) return false;
 
+  const englishWords = countEnglish(words);
+  const hasDiacriticals = DIACRITICAL_REGEX.test(trimmed);
+
+  // Strong negative guard: real Sanskrit transliteration never contains multiple English function words
+  if (englishWords >= 2) return false;
+  if (englishWords >= 1 && wordCount > 6) return false;
+
+  if (hasDiacriticals) {
+    // At least 2 words with diacriticals or pure Sanskrit line with 0 English words
+    const diacriticWords = trimmed.split(/\s+/).filter((w) => DIACRITICAL_REGEX.test(w)).length;
+    if (englishWords === 0 && (diacriticWords >= 2 || wordCount >= 3)) return true;
+    return false;
+  }
+
   const exclusiveCount = countExclusive(words);
   const commonCount = countCommon(words);
   const totalSanskrit = exclusiveCount + commonCount;
-  const englishWords = countEnglish(words);
 
-  // English function words are a strong negative signal:
-  // real Sanskrit transliteration never contains "the", "is", "in", etc.
-  if (englishWords >= 3) return false;
-  if (englishWords >= 2 && exclusiveCount === 0) return false;
-
-  // Exclusive terms are strong positive signals
-  if (exclusiveCount >= 2) return true;
-  if (exclusiveCount >= 1 && totalSanskrit >= 3 && wordCount <= 12) return true;
-
-  // High density of ANY Sanskrit in a short line with NO English words
+  if (exclusiveCount >= 2 && englishWords === 0) return true;
+  if (exclusiveCount >= 1 && totalSanskrit >= 3 && wordCount <= 12 && englishWords === 0) return true;
   if (englishWords === 0 && totalSanskrit >= 3 && wordCount <= 10) return true;
-  if (englishWords === 0 && wordCount <= 12 && wordCount > 0 && totalSanskrit / wordCount > 0.7) return true;
+  if (englishWords === 0 && wordCount <= 12 && totalSanskrit / wordCount > 0.7) return true;
 
   return false;
 }
 
 /**
- * Detect if a line is a verse reference.
+ * Detect if a standalone line is a verse citation / reference (e.g., "— Bhagavad-gītā 2.20").
  */
 function isVerseReference(line: string): boolean {
   const trimmed = line.trim();
-  return /^(Bhagavad|Srimad|Sri |BG|SB|CC|ISO|NOD|NOI|TLK|—\s*(Bhagavad|Srimad|Sri))/.test(trimmed)
-    || /^—?\s*(Bhagavad|Srimad|Sri)/.test(trimmed);
+  if (trimmed.length > 100) return false;
+  return /^(?:—|–|-)\s*(?:Bhagavad|Srimad|Śrīmad|Sri |Śrī |Caitanya|Chaitanya|Nectar of|Īśopaniṣad|Isopanisad|Brahma[- ]?sa[ṁm]hit[āa]|Śikṣāṣṭaka|Siksastaka|Upani[ṣs]ad|Teachings of|BG|Bg\.|SB|ŚB|CC|ISO|NOD|NOI|TLK|TQK|POP|LOB|KB)/i.test(trimmed)
+    || /^(?:Bhagavad[- ]?g[īi]t[āa]|Srimad|Śrīmad|Nectar of (?:Devotion|Instruction)|Īśopaniṣad|Isopanisad|Brahma[- ]?sa[ṁm]hit[āa]|BG|Bg\.|SB|ŚB|CC)\s+\d+(?:\.\d+)*$/i.test(trimmed);
 }
 
 /**
- * Detect if a line is an English translation of a preceding verse.
- * Translations are typically quoted English text that follows a Sanskrit verse.
+ * Detect if a line is a quoted English translation immediately following a verse.
  */
 function isTranslation(line: string, prevBlock: Block | undefined): boolean {
-  if (!prevBlock || prevBlock.type !== "verse") return false;
-  const trimmed = line.trim();
+  if (!prevBlock || (prevBlock.type !== "verse" && prevBlock.type !== "quote")) return false;
+  const trimmed = line.trim().replace(/^\*\*|\*\*$/g, "").trim();
 
-  // Starts with a quote mark
-  if (trimmed.startsWith('"') || trimmed.startsWith('\u201c')) {
+  if (trimmed.startsWith('"') || trimmed.startsWith("\u201c")) {
     const words = tokenize(trimmed);
-    const englishCount = countEnglish(words);
-    // Primarily English content
-    return englishCount >= 2;
+    return countEnglish(words) >= 2;
   }
-
   return false;
 }
 
@@ -209,24 +198,34 @@ type Block =
   | { type: "paragraph"; text: string }
   | { type: "mantra"; text: string }
   | { type: "bullet-list"; items: string[] }
+  | { type: "numbered-list"; items: string[] }
   | { type: "verse-card"; lines: string[]; translation?: string; ref?: string };
 
+const MANTRA_RE = /Hare\s+K[ṛr][ṣs][ṇn]a(?:[,/\s]+Hare\s+K[ṛr][ṣs][ṇn]a)?(?:[,/\s]+K[ṛr][ṣs][ṇn]a\s+K[ṛr][ṣs][ṇn]a)?(?:[,/\s]+Hare\s+Hare)(?:[,/\s]+Hare\s+R[āa]ma[,/\s]+Hare\s+R[āa]ma[,/\s]+R[āa]ma\s+R[āa]ma[,/\s]+Hare\s+Hare)?/i;
+
+/** Only classify as a standalone mantra card if non-mantra text on the line is short (<= 25 chars). */
+function isStandaloneMantra(line: string): boolean {
+  const cleaned = stripOuterItalics(line);
+  if (!/Hare\s+K[ṛr][ṣs][ṇn]a.*Hare\s+K[ṛr][ṣs][ṇn]a.*K[ṛr][ṣs][ṇn]a\s+K[ṛr][ṣs][ṇn]a.*Hare\s+Hare/i.test(cleaned)) {
+    return false;
+  }
+  const residue = cleaned.replace(MANTRA_RE, "").replace(/[\s.,;:!?"'"'\u201c\u201d()—–/-]/g, "");
+  return residue.length <= 25;
+}
+
 function parseBlocks(text: string): Block[] {
-  // Pre-process: ensure markdown headers start on their own lines.
-  // The AI sometimes generates "...sentence. ## Header" inline.
-  // Exclude # from the lookbehind to avoid splitting "##" into "#\n#".
+  // Ensure inline markdown headers start on their own lines
   const preprocessed = text.replace(/([^\n#])(#{1,3} )/g, "$1\n$2");
   const lines = preprocessed.split("\n");
   const blocks: Block[] = [];
   let currentParagraph: string[] = [];
   let currentBullets: string[] = [];
+  let currentNumbered: string[] = [];
 
   const flushParagraph = () => {
     if (currentParagraph.length > 0) {
       const joined = currentParagraph.join(" ").trim();
-      if (joined) {
-        blocks.push({ type: "paragraph", text: joined });
-      }
+      if (joined) blocks.push({ type: "paragraph", text: joined });
       currentParagraph = [];
     }
   };
@@ -238,40 +237,67 @@ function parseBlocks(text: string): Block[] {
     }
   };
 
+  const flushNumbered = () => {
+    if (currentNumbered.length > 0) {
+      blocks.push({ type: "numbered-list", items: [...currentNumbered] });
+      currentNumbered = [];
+    }
+  };
+
+  const flushAll = () => {
+    flushParagraph();
+    flushBullets();
+    flushNumbered();
+  };
+
   for (const line of lines) {
     const trimmed = line.trim();
 
-    // Empty line = paragraph break
     if (!trimmed) {
-      flushParagraph();
-      flushBullets();
+      flushAll();
       continue;
     }
 
-    // Horizontal rules (---, ***, ___) — skip them (just section dividers)
+    // Horizontal rules
     if (/^[-*_]{3,}$/.test(trimmed)) {
-      flushParagraph();
-      flushBullets();
+      flushAll();
       continue;
     }
 
-    // Blockquote lines (> text) — treat as verse if Sanskrit, else as quote
-    if (trimmed.startsWith("> ")) {
-      flushParagraph();
-      flushBullets();
-      const inner = trimmed.slice(2).trim();
-      if (isSanskritVerse(inner)) {
-        blocks.push({ type: "verse", text: inner });
+    // Blockquote lines (> text)
+    if (trimmed.startsWith(">")) {
+      flushAll();
+      const inner = trimmed.replace(/^>\s*/, "").trim();
+      if (!inner) continue;
+      if (isVerseReference(inner)) {
+        blocks.push({ type: "verse-ref", text: inner.replace(/^[—–-]\s*/, "") });
+      } else if (isSanskritVerse(inner)) {
+        blocks.push({ type: "verse", text: stripOuterItalics(inner) });
       } else {
-        blocks.push({ type: "translation", text: inner.replace(/^[""\u201c]|[""\u201d]$/g, "") });
+        blocks.push({
+          type: "translation",
+          text: inner.replace(/^\*\*|\*\*$/g, "").replace(/^[""\u201c]|[""\u201d]$/g, "").trim(),
+        });
       }
       continue;
     }
 
-    // Bullet list items (- or * or numbered)
-    const bulletMatch = trimmed.match(/^[-*•]\s+(.+)/) || trimmed.match(/^\d+[.)]\s+(.+)/);
+    // Numbered list items (1. or 1))
+    const numberedMatch = trimmed.match(/^\d+[.)]\s+(.+)/);
+    if (numberedMatch) {
+      flushParagraph();
+      flushBullets();
+      currentNumbered.push(numberedMatch[1]);
+      continue;
+    } else if (currentNumbered.length > 0) {
+      flushNumbered();
+    }
+
+    // Unordered bullet items (-, *, •) — avoid matching *italic verse* lines
+    const bulletMatch = trimmed.match(/^[-•]\s+(.+)/) || (trimmed.startsWith("* ") ? [trimmed, trimmed.slice(2)] : null);
     if (bulletMatch) {
       flushParagraph();
+      flushNumbered();
       currentBullets.push(bulletMatch[1]);
       continue;
     } else if (currentBullets.length > 0) {
@@ -280,71 +306,70 @@ function parseBlocks(text: string): Block[] {
 
     // Markdown headers
     if (trimmed.startsWith("### ")) {
-      flushParagraph();
+      flushAll();
       blocks.push({ type: "h3", text: trimmed.slice(4).trim() });
       continue;
     }
     if (trimmed.startsWith("## ")) {
-      flushParagraph();
+      flushAll();
       blocks.push({ type: "h2", text: trimmed.slice(3).trim() });
       continue;
     }
     if (trimmed.startsWith("# ")) {
-      flushParagraph();
+      flushAll();
       blocks.push({ type: "h1", text: trimmed.slice(2).trim() });
       continue;
     }
 
-    // Hare Krishna mantra detection
-    if (/Hare Krishna.*Hare Krishna.*Krishna Krishna.*Hare Hare/i.test(trimmed)) {
-      flushParagraph();
-      blocks.push({ type: "mantra", text: trimmed });
+    // Hare Krishna maha-mantra (standalone only — never hijack instructional paragraphs)
+    if (isStandaloneMantra(trimmed)) {
+      flushAll();
+      blocks.push({ type: "mantra", text: stripOuterItalics(trimmed) });
       continue;
     }
 
     // Verse reference line
     if (isVerseReference(trimmed)) {
-      flushParagraph();
-      blocks.push({ type: "verse-ref", text: trimmed });
+      flushAll();
+      blocks.push({ type: "verse-ref", text: trimmed.replace(/^[—–-]\s*/, "") });
       continue;
     }
 
-    // Translation detection: quoted English text right after a verse
+    // Translation right after a verse
     const lastBlock = blocks[blocks.length - 1];
     if (isTranslation(trimmed, lastBlock)) {
-      flushParagraph();
-      const cleanText = trimmed.replace(/^[""\u201c]|[""\u201d]$/g, "");
+      flushAll();
+      const cleanText = trimmed
+        .replace(/^\*\*|\*\*$/g, "")
+        .replace(/^[""\u201c]|[""\u201d]$/g, "")
+        .trim();
       blocks.push({ type: "translation", text: cleanText });
       continue;
     }
 
-    // Quoted verse (starts with " and contains Sanskrit)
-    if (trimmed.startsWith('"') && isSanskritVerse(trimmed)) {
-      flushParagraph();
-      blocks.push({ type: "quote", text: trimmed.replace(/^"|"$/g, "") });
+    // Quoted Sanskrit verse
+    if ((trimmed.startsWith('"') || trimmed.startsWith("\u201c")) && isSanskritVerse(trimmed)) {
+      flushAll();
+      blocks.push({ type: "quote", text: trimmed.replace(/^[""\u201c]|[""\u201d]$/g, "") });
       continue;
     }
 
-    // Sanskrit verse line (standalone, not too long)
-    if (isSanskritVerse(trimmed) && trimmed.length < 250) {
-      flushParagraph();
-      blocks.push({ type: "verse", text: trimmed });
+    // Standalone Sanskrit verse line (handles italic *sanskrit* too)
+    if (isSanskritVerse(trimmed)) {
+      flushAll();
+      blocks.push({ type: "verse", text: stripOuterItalics(trimmed) });
       continue;
     }
 
-    // Regular text
     currentParagraph.push(trimmed);
   }
 
-  flushParagraph();
-  flushBullets();
+  flushAll();
   return mergeVerseCards(blocks);
 }
 
 /**
- * Post-process blocks: merge consecutive verse, translation, verse-ref,
- * and quote blocks into unified "verse-card" blocks so they render as
- * a single visual unit.
+ * Merge consecutive verse, translation, verse-ref, and quote blocks into unified verse cards.
  */
 function mergeVerseCards(blocks: Block[]): Block[] {
   const merged: Block[] = [];
@@ -353,21 +378,20 @@ function mergeVerseCards(blocks: Block[]): Block[] {
   while (i < blocks.length) {
     const block = blocks[i];
 
-    // Start a card when we hit a verse or quote block
     if (block.type === "verse" || block.type === "quote") {
       const lines: string[] = [block.type === "quote" ? `\u201c${block.text}\u201d` : block.text];
       let translation: string | undefined;
       let ref: string | undefined;
       i++;
 
-      // Consume consecutive verse/quote/translation/verse-ref blocks
       while (i < blocks.length) {
         const next = blocks[i];
         if (next.type === "verse" || next.type === "quote") {
           lines.push(next.type === "quote" ? `\u201c${next.text}\u201d` : next.text);
           i++;
-        } else if (next.type === "translation" && !translation) {
-          translation = next.text;
+        } else if (next.type === "translation") {
+          // Concatenate multi-line blockquote translations into the same verse card
+          translation = translation ? `${translation} ${next.text}` : next.text;
           i++;
         } else if (next.type === "verse-ref" && !ref) {
           ref = next.text;
@@ -381,13 +405,18 @@ function mergeVerseCards(blocks: Block[]): Block[] {
       continue;
     }
 
-    // Standalone translation or ref that wasn't preceded by a verse —
-    // wrap them in a card too so they always get the box treatment
     if (block.type === "translation") {
-      merged.push({ type: "verse-card", lines: [], translation: block.text });
-      i++;
+      let ref: string | undefined;
+      if (i + 1 < blocks.length && blocks[i + 1].type === "verse-ref") {
+        ref = (blocks[i + 1] as { type: "verse-ref"; text: string }).text;
+        i += 2;
+      } else {
+        i++;
+      }
+      merged.push({ type: "verse-card", lines: [], translation: block.text, ref });
       continue;
     }
+
     if (block.type === "verse-ref") {
       merged.push({ type: "verse-card", lines: [], ref: block.text });
       i++;
@@ -404,68 +433,92 @@ function mergeVerseCards(blocks: Block[]): Block[] {
 // ─── Voice Mode Splitter ──────────────────────────────────────────
 
 /**
- * For voice mode: split wall of text into readable paragraphs.
+ * Format voice-mode prose into airy, scannable paragraphs & verse/mantra cards.
+ * Always runs mergeVerseCards() so detected Sanskrit verses never disappear.
  */
 function splitVoiceText(text: string): Block[] {
-  // If it already has structure, parse normally
-  if (text.includes("\n\n") || text.includes("# ") || text.includes("\n- ")) {
+  // If the text already has paragraph breaks or markdown structure, parse cleanly
+  if (text.includes("\n\n") || text.includes("# ") || text.includes("\n- ") || text.includes("\n> ")) {
     return parseBlocks(text);
   }
 
-  // Split into sentences
-  const sentences = text.match(/[^.!?]+[.!?]+/g) || [text];
+  // Fallback for legacy single-paragraph voice answers: group 3 sentences per paragraph
+  const sentences = text.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g) || [text];
   const blocks: Block[] = [];
   const SENTENCES_PER_PARAGRAPH = 3;
 
   let i = 0;
   while (i < sentences.length) {
     const sentence = sentences[i].trim();
-
-    // Check if this sentence contains a Sanskrit verse
-    if (isSanskritVerse(sentence) && sentence.length < 250) {
-      blocks.push({ type: "verse", text: sentence });
+    if (!sentence) {
       i++;
       continue;
     }
 
-    // Check for Hare Krishna mantra
-    if (/Hare Krishna.*Hare Krishna.*Krishna Krishna.*Hare Hare/i.test(sentence)) {
-      blocks.push({ type: "mantra", text: sentence });
+    if (isStandaloneMantra(sentence)) {
+      blocks.push({ type: "mantra", text: stripOuterItalics(sentence) });
       i++;
       continue;
     }
 
-    // Group 3 sentences into a paragraph
-    const chunk = sentences.slice(i, i + SENTENCES_PER_PARAGRAPH).join(" ").trim();
-    if (chunk) {
-      blocks.push({ type: "paragraph", text: chunk });
+    if (isSanskritVerse(sentence)) {
+      blocks.push({ type: "verse", text: stripOuterItalics(sentence) });
+      i++;
+      continue;
     }
-    i += SENTENCES_PER_PARAGRAPH;
+
+    // Collect up to 3 prose sentences, stopping early if a mantra/verse appears
+    const group: string[] = [sentence];
+    let step = 1;
+    while (step < SENTENCES_PER_PARAGRAPH && i + step < sentences.length) {
+      const next = sentences[i + step].trim();
+      if (!next) {
+        step++;
+        continue;
+      }
+      if (isStandaloneMantra(next) || isSanskritVerse(next)) break;
+      group.push(next);
+      step++;
+    }
+    blocks.push({ type: "paragraph", text: group.join(" ") });
+    i += step;
   }
 
-  return blocks;
+  return mergeVerseCards(blocks);
 }
 
-// ─── Inline Sanskrit Highlighting ─────────────────────────────────
+// ─── Inline Formatting (Bold, Italic, Scripture Chips, Sanskrit) ──
 
-/**
- * Process inline markdown: **bold**, *italic*, and Sanskrit highlighting.
- * Handles nested patterns like **bold *italic* bold**.
- */
-function renderInlineText(text: string): React.ReactNode {
-  // First pass: split on markdown bold and italic markers
+function renderPlainWithRefsAndSanskrit(text: string): React.ReactNode {
+  // First split inline scripture references into subtle badges
+  const refParts = text.split(INLINE_SCRIPTURE_REF_RE);
+  if (refParts.length === 1) {
+    return highlightSanskrit(text);
+  }
+
+  return refParts.map((part, idx) => {
+    if (!part) return null;
+    // Odd indices are captured scripture references
+    if (idx % 2 === 1) {
+      return (
+        <span key={idx} className="scripture-chip">
+          {part}
+        </span>
+      );
+    }
+    return <React.Fragment key={idx}>{highlightSanskrit(part)}</React.Fragment>;
+  });
+}
+
+function renderInlineText(text: string, allowRefChips = true): React.ReactNode {
   const parts: React.ReactNode[] = [];
   let key = 0;
-
-  // Regex: match **bold**, *italic* (but not ** inside **)
-  // Process bold first, then italic within remaining segments
   const segments = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
 
   for (const seg of segments) {
     if (!seg) continue;
 
-    // Bold: **text**
-    if (seg.startsWith("**") && seg.endsWith("**")) {
+    if (seg.startsWith("**") && seg.endsWith("**") && seg.length > 4) {
       const inner = seg.slice(2, -2);
       parts.push(
         <strong key={key++} className="font-semibold" style={{ color: "var(--text-primary)" }}>
@@ -475,30 +528,33 @@ function renderInlineText(text: string): React.ReactNode {
       continue;
     }
 
-    // Italic: *text*
     if (seg.startsWith("*") && seg.endsWith("*") && seg.length > 2) {
       const inner = seg.slice(1, -1);
+      const isSanskritTerm = DIACRITICAL_REGEX.test(inner) || countSanskritWords(inner) >= 1;
       parts.push(
-        <em key={key++} className="italic" style={{ color: "var(--vermillion-bright)" }}>
+        <em
+          key={key++}
+          className={isSanskritTerm ? "italic font-serif font-medium" : "italic"}
+          style={{ color: isSanskritTerm ? "var(--sanskrit-ink)" : "var(--text-primary)" }}
+        >
           {inner}
         </em>
       );
       continue;
     }
 
-    // Plain text — apply Sanskrit highlighting
-    parts.push(<React.Fragment key={key++}>{highlightSanskrit(seg)}</React.Fragment>);
+    parts.push(
+      <React.Fragment key={key++}>
+        {allowRefChips ? renderPlainWithRefsAndSanskrit(seg) : highlightSanskrit(seg)}
+      </React.Fragment>
+    );
   }
 
   return parts.length > 0 ? parts : text;
 }
 
-/**
- * Detect Sanskrit phrases within English text and highlight them
- * in Vedabase red-brown italic. Requires 2+ consecutive Sanskrit words.
- */
 function highlightSanskrit(text: string): React.ReactNode {
-  const words = text.split(/(\s+)/); // preserve whitespace
+  const words = text.split(/(\s+)/);
   const result: React.ReactNode[] = [];
   let sanskritRun: string[] = [];
   let normalRun: string[] = [];
@@ -518,7 +574,7 @@ function highlightSanskrit(text: string): React.ReactNode {
       if (sanskritWordCount >= 2) {
         flushNormal();
         result.push(
-          <span key={key++} style={{ color: "var(--vermillion-bright)" }} className="italic font-medium">
+          <span key={key++} style={{ color: "var(--sanskrit-ink)" }} className="italic font-serif font-medium">
             {joined}
           </span>
         );
@@ -531,17 +587,14 @@ function highlightSanskrit(text: string): React.ReactNode {
 
   for (const token of words) {
     if (/^\s+$/.test(token)) {
-      if (sanskritRun.length > 0) {
-        sanskritRun.push(token);
-      } else {
-        normalRun.push(token);
-      }
+      if (sanskritRun.length > 0) sanskritRun.push(token);
+      else normalRun.push(token);
       continue;
     }
 
-    const clean = token.replace(/[.,;:!?"'"'()[\]{}]/g, "").toLowerCase();
-    const isSanskrit = ALL_SANSKRIT.has(clean) || SANSKRIT_ENDINGS.test(clean)
-      || DIACRITICAL_REGEX.test(token);
+    const clean = token.replace(/[.,;:!?"'"'\u201c\u201d()[\]{}]/g, "").toLowerCase();
+    const isSanskrit =
+      ALL_SANSKRIT.has(clean) || (clean.length >= 4 && SANSKRIT_ENDINGS.test(clean)) || DIACRITICAL_REGEX.test(token);
 
     if (isSanskrit) {
       sanskritRun.push(token);
@@ -567,6 +620,9 @@ export default function RichAnswer({ text, mode = "text", isStreaming }: Props) 
 
   if (!text && !isStreaming) return null;
 
+  // Treat the opening paragraph as an Essence callout when the answer has structured sections
+  const hasSectionHeadings = blocks.some((b) => b.type === "h2" || b.type === "h1");
+
   return (
     <div className={`rich-answer space-y-5 ${isStreaming ? "streaming-cursor" : ""}`}>
       {blocks.map((block, i) => {
@@ -575,60 +631,54 @@ export default function RichAnswer({ text, mode = "text", isStreaming }: Props) 
             return (
               <h2
                 key={i}
-                className="text-2xl font-serif pt-3 pb-2"
+                className="font-serif font-bold text-[1.5rem] leading-snug pt-3 pb-2"
                 style={{
                   color: "var(--text-primary)",
                   borderBottom: "1px solid var(--glass-border)",
-                  letterSpacing: "-0.02em",
+                  letterSpacing: "-0.015em",
                 }}
               >
-                {block.text}
+                {renderInlineText(block.text, false)}
               </h2>
             );
+
           case "h2":
             return (
               <h3
                 key={i}
-                className="text-xl font-serif pt-5 pb-1 flex items-center gap-3"
-                style={{ color: "var(--text-primary)", letterSpacing: "-0.02em" }}
+                className="font-serif font-bold text-[1.3rem] leading-snug pt-5 pb-1 flex items-center gap-3"
+                style={{ color: "var(--text-primary)", letterSpacing: "-0.015em" }}
               >
                 <span
                   className="w-1 h-6 rounded-full inline-block shrink-0"
-                  style={{ background: "var(--gold-dim)" }}
+                  style={{ background: "linear-gradient(180deg, var(--gold), var(--gold-dim))" }}
                 />
-                {block.text}
+                <span>{renderInlineText(block.text, false)}</span>
               </h3>
             );
+
           case "h3":
             return (
               <h4
                 key={i}
-                className="text-lg font-serif pt-3 font-medium"
-                style={{ color: "var(--text-body)", letterSpacing: "-0.02em" }}
+                className="font-serif font-semibold text-[1.15rem] leading-snug pt-2"
+                style={{ color: "var(--text-primary)" }}
               >
-                {block.text}
+                {renderInlineText(block.text, false)}
               </h4>
             );
+
           case "verse-card":
             return (
-              <div
-                key={i}
-                className="my-6 overflow-hidden"
-                style={{
-                  borderLeft: "3px solid #C9A84C",
-                  background: "rgba(201,168,76,0.03)",
-                  borderRadius: "0 12px 12px 0",
-                  padding: "14px 18px",
-                }}
-              >
+              <blockquote key={i} className="verse-card my-6 px-5 py-4 sm:px-6 sm:py-5">
                 <div className="space-y-3">
                   {block.lines.length > 0 && (
                     <div className="space-y-1">
                       {block.lines.map((line, j) => (
                         <p
                           key={j}
-                          className="font-serif italic"
-                          style={{ color: "#c75b39", fontSize: 15 }}
+                          className="font-serif italic text-[1.05rem] leading-relaxed"
+                          style={{ color: "var(--sanskrit-ink)" }}
                         >
                           {line}
                         </p>
@@ -637,66 +687,93 @@ export default function RichAnswer({ text, mode = "text", isStreaming }: Props) 
                   )}
                   {block.translation && (
                     <p
-                      className="font-sans"
+                      className="font-serif text-[1.1rem] leading-relaxed font-medium"
                       style={{
-                        color: "#2C4A78",
-                        fontWeight: 600,
-                        fontSize: 16,
-                        borderTop: block.lines.length > 0 ? "1px solid rgba(201,168,76,0.15)" : undefined,
+                        color: "var(--text-primary)",
+                        borderTop:
+                          block.lines.length > 0 ? "1px solid rgba(201,168,76,0.22)" : undefined,
                         paddingTop: block.lines.length > 0 ? "0.75rem" : undefined,
                       }}
                     >
-                      &ldquo;{block.translation}&rdquo;
+                      &ldquo;{renderInlineText(block.translation, false)}&rdquo;
                     </p>
                   )}
                   {block.ref && (
-                    <p
-                      className="text-sm font-sans uppercase tracking-widest"
-                      style={{ color: "#8B7332" }}
-                    >
-                      {block.ref}
-                    </p>
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <span
+                        className="inline-block px-2.5 py-0.5 rounded-full text-[0.78rem] font-sans font-semibold uppercase tracking-wider"
+                        style={{
+                          color: "var(--gold-dim)",
+                          background: "rgba(201,168,76,0.14)",
+                          border: "1px solid rgba(201,168,76,0.28)",
+                        }}
+                      >
+                        {block.ref}
+                      </span>
+                    </div>
                   )}
                 </div>
-              </div>
+              </blockquote>
             );
-          /* Legacy fallbacks — these shouldn't appear after mergeVerseCards,
-             but keep them so the compiler doesn't complain */
-          case "verse":
-          case "translation":
-          case "quote":
-          case "verse-ref":
-            return null;
+
           case "mantra":
             return (
               <div
                 key={i}
-                className="mantra-block my-6 py-5 px-8 rounded-xl text-center"
+                className="mantra-block my-6 py-5 px-5 sm:px-8 rounded-xl text-center"
                 style={{
-                  background: "linear-gradient(to right, rgba(201,168,76,0.08), rgba(194,77,44,0.06), rgba(201,168,76,0.08))",
-                  border: "1px solid rgba(201,168,76,0.2)",
+                  background:
+                    "linear-gradient(135deg, rgba(201,168,76,0.12), rgba(184,68,34,0.06), rgba(201,168,76,0.12))",
+                  border: "1px solid rgba(201,168,76,0.32)",
                 }}
               >
                 <p
-                  className="font-serif text-xl leading-loose tracking-wide"
+                  className="font-serif italic text-[1.18rem] leading-loose tracking-wide font-medium"
                   style={{ color: "var(--text-primary)" }}
                 >
-                  {block.text}
+                  {renderInlineText(block.text, false)}
                 </p>
               </div>
             );
+
+          case "numbered-list":
+            return (
+              <ol key={i} className="space-y-3.5 my-4">
+                {block.items.map((item, j) => (
+                  <li key={j} className="flex items-start gap-3.5">
+                    <span
+                      className="mt-1 w-7 h-7 rounded-full flex items-center justify-center shrink-0 font-serif font-bold text-[0.875rem]"
+                      style={{
+                        background: "linear-gradient(135deg, rgba(201,168,76,0.22), rgba(201,168,76,0.1))",
+                        border: "1px solid rgba(201,168,76,0.45)",
+                        color: "var(--gold-dim)",
+                      }}
+                    >
+                      {j + 1}
+                    </span>
+                    <span
+                      className="font-sans text-[1.0625rem] leading-[1.78] flex-1"
+                      style={{ color: "var(--text-body)" }}
+                    >
+                      {renderInlineText(item)}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            );
+
           case "bullet-list":
             return (
-              <ul key={i} className="space-y-2 pl-2 my-3">
+              <ul key={i} className="space-y-2.5 pl-1 my-3">
                 {block.items.map((item, j) => (
                   <li key={j} className="flex items-start gap-3">
                     <span
-                      className="mt-2.5 w-1.5 h-1.5 rounded-full shrink-0"
+                      className="mt-[0.7rem] w-1.5 h-1.5 rounded-full shrink-0"
                       style={{ background: "var(--gold-dim)" }}
                     />
                     <span
-                      className="font-sans"
-                      style={{ color: "var(--text-body)", fontSize: 18, fontWeight: 450, lineHeight: 1.75 }}
+                      className="font-sans text-[1.0625rem] leading-[1.78] flex-1"
+                      style={{ color: "var(--text-body)" }}
                     >
                       {renderInlineText(item)}
                     </span>
@@ -704,22 +781,36 @@ export default function RichAnswer({ text, mode = "text", isStreaming }: Props) 
                 ))}
               </ul>
             );
-          case "paragraph":
+
+          case "paragraph": {
+            const isEssenceLead = i === 0 && hasSectionHeadings && mode === "text";
+            if (isEssenceLead) {
+              return (
+                <div key={i} className="essence-callout px-5 py-4 mb-2">
+                  <p
+                    className="font-serif text-[1.15rem] leading-[1.75] font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {renderInlineText(block.text)}
+                  </p>
+                </div>
+              );
+            }
             return (
               <p
                 key={i}
-                className="font-sans"
-                style={{
-                  color: "var(--text-body)",
-                  fontSize: 18,
-                  fontWeight: 450,
-                  lineHeight: 1.75,
-                  marginBottom: 18,
-                }}
+                className={
+                  mode === "voice"
+                    ? "font-serif text-[1.125rem] leading-[1.85]"
+                    : "font-sans text-[1.0625rem] leading-[1.8]"
+                }
+                style={{ color: "var(--text-body)" }}
               >
                 {renderInlineText(block.text)}
               </p>
             );
+          }
+
           default:
             return null;
         }
