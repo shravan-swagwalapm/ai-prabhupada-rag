@@ -12,5 +12,7 @@ web/out/
 !README.md
 tests/
 data_local/
+faiss_indexes/*.sqlite
+faiss_indexes/*.sqlite*
 __pycache__/
 .git/

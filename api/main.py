@@ -829,11 +829,19 @@ async def health_check():
     FAISS loading (LFS download can take 5-7 min on first deploy).
     Clients should check 'search_ready' field before querying."""
     ready = _search_func is not None
+    runtime_stats = {"faiss_mmap": False, "metadata_backend": "none"}
+    if _faiss_loaded:
+        try:
+            from search_scriptures_faiss import get_search_runtime_stats
+            runtime_stats = get_search_runtime_stats()
+        except Exception:
+            pass
     return {
         "status": "ok" if ready else "starting",
         "faiss_loaded": _faiss_loaded,
         "search_ready": ready,
         "cache_entries": _answer_cache.size() if _answer_cache else 0,
+        **runtime_stats,
     }
 
 

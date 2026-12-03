@@ -53,6 +53,8 @@ embeddings_optimized/
 embeddings_cache.db
 data_local/
 # faiss_indexes/ tracked via Git LFS (see .gitattributes)
+faiss_indexes/*.sqlite
+faiss_indexes/*.sqlite*
 
 # Build output
 web/out/

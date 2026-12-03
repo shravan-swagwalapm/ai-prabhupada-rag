@@ -1,0 +1,36 @@
+name: Production Uptime Guard
+
+permissions: {}
+
+on:
+  schedule:
+    # Every 30 minutes — catches Railway billing eviction (404) & unloaded FAISS
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Override health endpoint URL (for failure-path verification)"
+        required: false
+        default: "https://prabhupada-api-production.up.railway.app/api/health"
+
+jobs:
+  health-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Probe production /api/health and verify FAISS readiness
+        env:
+          TARGET_URL: ${{ github.event.inputs.target_url || 'https://prabhupada-api-production.up.railway.app/api/health' }}
+        run: |
+          set -euo pipefail
+          echo "Probing $TARGET_URL ..."
+          BODY=$(curl -fsS --max-time 20 --retry 1 --retry-delay 5 -- "$TARGET_URL")
+          echo "Response: $BODY"
+          python3 -c '
+          import json, sys
+          data = json.loads(sys.argv[1])
+          assert data.get("status") == "ok", f"status not ok: {data}"
+          assert data.get("faiss_loaded") is True, f"faiss_loaded not true: {data}"
+          assert data.get("search_ready") is True, f"search_ready not true: {data}"
+          print("UPTIME GUARD GREEN")
+          ' "$BODY"
