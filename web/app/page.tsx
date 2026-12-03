@@ -373,7 +373,7 @@ export default function Home() {
         className="mt-auto pt-16 pb-6 text-center font-sans"
         style={{ color: "var(--text-muted)", fontSize: "14px", letterSpacing: "0.04em" }}
       >
-        Powered by FAISS + Claude Sonnet 4.5 + ElevenLabs
+        Powered by FAISS + Claude + ElevenLabs
       </footer>
     </main>
   );
